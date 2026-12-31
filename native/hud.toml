@@ -1,0 +1,30 @@
+version = 1
+[routing]
+brain = "medgemma"
+
+[providers]
+
+[providers.medgemma]
+kind = "openai-compat"
+endpoint = "http://127.0.0.1:18001/v1"
+model = "medgemma-2"
+api_key_env = "MEDGEMMA_API_KEY"
+
+[ui]
+hud_anchor = "top-left"
+hud_style = "pill"
+locale = "zh-cn"
+voice_transcript = true
+
+[control]
+conversational_pointing = true
+interrupt_on_external_input = true
+execution_mode = "standard"
+
+[memory]
+enabled = true
+profile = "medgemma-hud"
+
+[policy]
+denied_actions = ["click","drag","scroll","key","text","hold","focus_window","launch_app","open_url","still_export"]
+

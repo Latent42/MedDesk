@@ -1,0 +1,13 @@
+[Unit]
+Description=DeskDive SenseVoice and CosyVoice inference
+
+[Service]
+WorkingDirectory=%h/medgemma-skydive/voice
+ExecStart=%h/medgemma-skydive/voice/venv/bin/python -u service.py
+Environment=PYTHONPATH=%h/medgemma-skydive/voice/src
+Environment=HF_HUB_OFFLINE=1 OMP_NUM_THREADS=3 MKL_NUM_THREADS=3 PYTHONNOUSERSITE=1
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=10
+ExecStopPost=-/usr/bin/unlink %h/medgemma-skydive/voice/speech.sock

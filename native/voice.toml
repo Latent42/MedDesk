@@ -1,0 +1,44 @@
+version = 1
+[routing]
+brain = "medgemma"
+speech = "sensevoice"
+
+[providers]
+
+[providers.medgemma]
+kind = "openai-compat"
+endpoint = "http://127.0.0.1:18001/v1"
+model = "medgemma-2"
+api_key_env = "MEDGEMMA_API_KEY"
+
+[ui]
+hud_anchor = "top-left"
+hud_style = "pill"
+locale = "zh-cn"
+voice_transcript = false
+
+[control]
+conversational_pointing = true
+interrupt_on_external_input = true
+execution_mode = "standard"
+
+[memory]
+enabled = true
+profile = "medgemma-hud"
+
+[policy]
+denied_actions = ["click","drag","scroll","key","text","hold","focus_window","launch_app","open_url","still_export"]
+
+
+[providers.sensevoice]
+kind = "openai-stt"
+model = "SenseVoiceSmall"
+endpoint = "http://127.0.0.1:18002/v1"
+transcription_language = "zh"
+
+[voice_output]
+enabled = true
+endpoint = "http://127.0.0.1:18002/v1"
+model = "CosyVoice-300M-SFT"
+voice = "中文女"
+sample_rate = 24000

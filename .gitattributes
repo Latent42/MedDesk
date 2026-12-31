@@ -1,0 +1,6 @@
+# Preserve Linux service files and the Windows script host encoding.
+native/voice/*.service text eol=lf
+native/voice/*.py text eol=lf
+voice-bar.vbs binary
+*.png binary
+*.gif binary

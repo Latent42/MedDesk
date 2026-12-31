@@ -1,0 +1,2067 @@
+--- a/src/control/owner.rs
++++ b/src/control/owner.rs
+@@ -407,6 +407,7 @@
+     still_notice: Option<(StillExportNotice, Instant)>,
+     active_command: Option<ToolCall>,
+     hud_command: Option<Arc<str>>,
++    local_reply: Option<crate::overlay::AssistantReply>,
+     hud_seq: Arc<AtomicU64>,
+     has_partial: bool,
+     voice_revision: u64,
+@@ -623,6 +624,7 @@
+             still_notice: None,
+             active_command: None,
+             hud_command: None,
++            local_reply: None,
+             hud_seq: Arc::default(),
+             has_partial: false,
+             voice_revision: 0,
+@@ -702,6 +704,8 @@
+         self.overlay.set_motion_trail(self.config.motion_trail);
+         let mut state = self.status.state;
+         let mut previous_review = (self.review_status(), self.handoff_stop_failed);
++        #[cfg(windows)]
++        let mut motion = None;
+         loop {
+             // Arm before testing idle so the last read cannot fall between
+             // the idle check and registration of the receiver wakeup.
+@@ -711,6 +715,15 @@
+                 brain.refresh_projection(&self.context, self.config.execution_mode);
+             }
+             let presented = self.presented_state();
++            #[cfg(windows)]
++            if matches!(self.status.state, SessionState::Ready | SessionState::Listening | SessionState::Running | SessionState::Editing)
++                && !self.handoff_stop_failed && !*self.handoff_isolation.borrow()
++            {
++                motion.get_or_insert_with(|| crate::desktop::win32::motion::Sampler::start(
++                    self.config.privacy.excluded_apps.clone()));
++            } else {
++                motion = None;
++            }
+             let review = (self.review_status(), self.handoff_stop_failed);
+             let changed = review != previous_review;
+             if changed {
+@@ -1339,12 +1352,15 @@
+                 }
+             }
+             OverlayEvent::ResumeClicked { verified_origin } => {
++                if self.status.state == Terminated && !verified_origin {
++                    return;
++                }
+                 if self.monitor == MonitorState::Failed {
+                     *inputs = self.desktop.events();
+                     self.set_monitor(MonitorState::AwaitingPhysicalInput);
+                     return;
+                 }
+-                if matches!(self.status.state, Paused | Editing) {
++                if matches!(self.status.state, Paused | Editing | Terminated) {
+                     let origin = if verified_origin {
+                         ResumeOrigin::LocalTrusted
+                     } else {
+@@ -1481,13 +1497,25 @@
+ 
+     fn hud_context(&self) -> HudContext {
+         HudContext {
+-            foreground: self.shell_status().map(|status| {
+-                crate::overlay::Foreground::new(
+-                    &status,
++            foreground: if let Some(reply) = &self.local_reply
++                && !self.protected_input
++                && self.binding.kind == SurfaceKind::Native
++                && matches!(self.status.state, Ready | Listening)
++                && !self.shell_selected()
++            {
++                Some(crate::overlay::Foreground::local(
+                     self.foreground.0.clone(),
+-                    self.shell.hud_reply(),
+-                )
+-            }),
++                    reply.clone(),
++                ))
++            } else {
++                self.shell_status().map(|status| {
++                    crate::overlay::Foreground::new(
++                        &status,
++                        self.foreground.0.clone(),
++                        self.shell.hud_reply(),
++                    )
++                })
++            },
+             review: Some(self.review_status()),
+             handoff_stop_failed: self.handoff_stop_failed,
+             annotations: self.annotations.clone(),
+--- a/src/control/owner/session.rs
++++ b/src/control/owner/session.rs
+@@ -146,6 +146,7 @@
+         if self.pending.is_some() && !self.shell.running() {
+             return Ok(SessionResetOutcome::ReviewActive);
+         }
++        self.local_reply = None;
+         let caps = self.desktop.capabilities();
+         let next_state = match self.status.state {
+             Paused | Terminated | Editing => self.status.state,
+@@ -293,6 +294,7 @@
+         self.remote.semantic = None;
+         self.status.observation_id = None;
+         self.review_observation = None;
++        self.local_reply = None;
+         self.hud_command = None;
+         self.release_hold();
+     }
+@@ -526,6 +528,8 @@
+             state
+         };
+         if matches!(state, Paused | Terminated) {
++            #[cfg(windows)]
++            self.desktop.stop_capture_stream();
+             self.disarm_unattended();
+         }
+         let redirect = state == Running && self.turn.is_some();
+@@ -576,6 +580,7 @@
+             self.progress = progress;
+         }
+         self.status.scene_revision += 1;
++        self.local_reply = None;
+         self.status.state = state;
+         if state != Paused {
+             self.status.pause_cause = None;
+@@ -810,6 +815,7 @@
+         if self.turn.is_none() {
+             self.motion.clear();
+             self.still_notice = None;
++            self.local_reply = None;
+             self.turn_id += 1;
+             let origin = ProposalOrigin {
+                 turn_id: self.turn_id,
+@@ -936,6 +942,17 @@
+                     .unwrap_or_default();
+                 self.context.commit_turn(self.turn_id, &user, &t.answer);
+                 if self.report.outcome.is_success() && !blocked(self.status.state) {
++                    let local = matches!(
++                        self.command_origin,
++                        Some(CommandOrigin::LocalText | CommandOrigin::CommittedSpeech)
++                    );
++                    // Local CLI smoke tests can exercise the same renderer without
++                    // simulating a trusted physical press on the HUD.
++                    let cli = self.command_origin == Some(CommandOrigin::Cli)
++                        && std::env::var("DESKDIVE_HUD_CLI_REPLY").as_deref() == Ok("1");
++                    if local || cli {
++                        self.local_reply = crate::overlay::AssistantReply::from_text(&t.answer);
++                    }
+                     self.speak_final(&t.answer);
+                 }
+             }
+--- a/src/overlay/foreground.rs
++++ b/src/overlay/foreground.rs
+@@ -66,6 +66,10 @@
+         else {
+             return None;
+         };
++        Self::from_text(text)
++    }
++
++    pub(crate) fn from_text(text: &str) -> Option<Self> {
+         const LIMIT: usize = 32 * 1024;
+         let mut clean = String::with_capacity(text.len().min(LIMIT));
+         for g in text.graphemes(true) {
+@@ -117,6 +121,15 @@
+ }
+ 
+ impl Foreground {
++    pub(crate) fn local(select: mpsc::Sender<PromptTarget>, reply: AssistantReply) -> Self {
++        Self {
++            target: PromptTarget::LocalBrain,
++            notice: MsgKey::StatusReady,
++            reply: Some(reply),
++            select,
++        }
++    }
++
+     pub fn new(
+         status: &ShellStatus,
+         select: mpsc::Sender<PromptTarget>,
+--- a/src/overlay/layout.rs
++++ b/src/overlay/layout.rs
+@@ -215,6 +215,9 @@
+     pub(super) status: Rect,
+     pub(super) notice: Option<MsgKey>,
+     pub(super) review: Option<(Rect, String)>,
++    pub(super) answer: Option<(Rect, AssistantReply)>,
++    pub(super) text_scroll: u32,
++    pub(super) text_overflow: u32,
+     pub(super) review_unknown: bool,
+     pub(super) host: Rect,
+     pub(super) locale: Locale,
+@@ -362,6 +365,9 @@
+             notice,
+             review: None,
+             review_unknown: false,
++            answer: None,
++            text_scroll: if *state == PillState::Editing { u32::MAX } else { 0 },
++            text_overflow: 0,
+             editor: None,
+             stop: None,
+             resume: None,
+@@ -374,8 +380,13 @@
+             recording: None,
+             live_width: 0,
+         };
++        let action_label = if *state == PillState::Terminated {
++            MsgKey::BtnResume
++        } else {
++            MsgKey::BtnStop
++        };
+         let stop_w = (34.
+-            + (render::measure_text(fonts, c.text(MsgKey::BtnStop), None, s, Weight::SEMIBOLD).0
++            + (render::measure_text(fonts, c.text(action_label), None, s, Weight::SEMIBOLD).0
+                 as f32
+                 / s))
+             .ceil() as u32;
+@@ -419,9 +430,7 @@
+                 .max(72);
+             let available = (host.width as f32 / s).floor() as u32;
+             let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
+-            let reserved = if stopped {
+-                54
+-            } else if secondary {
++            let reserved = if secondary {
+                 94 + stop_w
+             } else {
+                 54 + stop_w
+@@ -445,8 +454,10 @@
+             };
+             l.orb = control(5, 32);
+             l.status = rect(px(36), 0, px(w - reserved + 36) - px(36), px(h));
+-            if !stopped {
+-                let x = w - 6 - stop_w;
++            let x = w - 6 - stop_w;
++            if stopped {
++                l.resume = Some(control(x, stop_w));
++            } else {
+                 l.stop = Some(control(x, stop_w));
+                 if editing {
+                     l.editor = Some(control(36, x - 48));
+@@ -594,10 +605,79 @@
+         );
+     }
+ 
++    pub(super) fn scroll_text(&mut self, rows: i32) -> bool {
++        let old = self.text_scroll;
++        let step = render::line_height(self.scale) as i32;
++        self.text_scroll = old.saturating_add_signed(rows.saturating_mul(step))
++            .min(self.text_overflow);
++        old != self.text_scroll
++    }
++
++    // Measure the actual shaped draft. Recompute from the one-line geometry
++    // on every edit so backspace can undo both width and height growth.
++    pub(super) fn fit_editor(&mut self, text: &str, fonts: &mut FontSystem) {
++        let Some(field) = &mut self.editor else { return };
++        let scale = self.scale;
++        let px = |v: f32| (v * scale).round() as u32;
++        let line = render::line_height(scale);
++        let fringe = self.bounds.width.saturating_sub(field.width);
++        let caret = px(3.).max(2);
++        let natural = render::measure_text(fonts, text, None, scale, Weight::NORMAL).0;
++        let width = (natural + fringe + caret + px(8.)).clamp(px(448.), px(720.))
++            .min(self.host.width);
++        if let Some(stop) = &mut self.stop {
++            stop.x += width as i32 - self.bounds.width as i32;
++        }
++        self.bounds.width = width;
++        field.width = width.saturating_sub(fringe).max(1);
++        let wrap = field.width.saturating_sub(caret).max(1);
++        let needed = render::measure_text(fonts, text, Some(wrap), scale, Weight::NORMAL).1.max(line);
++        let first = px(if self.recording.is_some() || self.sharing { 24. } else { 32. });
++        let base = self.bounds.height.saturating_sub(field.height.saturating_sub(first));
++        let rows = (self.host.height.saturating_sub(base) / line + 1).min(10);
++        let visible = needed.min(rows * line);
++        self.text_overflow = needed - visible;
++        self.text_scroll = self.text_scroll.min(self.text_overflow);
++        let height = base + visible - line;
++        if let Some((area, _)) = &mut self.review {
++            area.y += height as i32 - self.bounds.height as i32;
++        }
++        self.bounds.height = height;
++        field.height = first + visible - line;
++    }
++
++    // Keep the controls and any review notice above the answer. The native
++    // Assistant panel remains available for text beyond the preview height.
++    pub(super) fn reserve_answer(&mut self, reply: &AssistantReply, fonts: &mut FontSystem) {
++        let px = |v: f32| (self.scale * v).round() as u32;
++        let margin = px(14.);
++        let natural = render::measure_text(fonts, reply.text(), None, self.scale, Weight::NORMAL).0;
++        let extra = (natural + 2 * margin + px(4.)).min(px(600.)).min(self.host.width)
++            .saturating_sub(self.bounds.width);
++        self.bounds.width += extra;
++        self.status.width += extra;
++        for control in self.editor.iter_mut().chain(&mut self.stop) {
++            control.x += extra as i32;
++        }
++        let width = self.bounds.width.saturating_sub(2 * margin).max(1);
++        let room = self.host.height.saturating_sub(self.bounds.height);
++        let line = render::line_height(self.scale);
++        let needed = render::measure_text(fonts, reply.text(), Some(width), self.scale, Weight::NORMAL).1;
++        let height = needed.min((room.saturating_sub(px(12.)) / line).min(12) * line);
++        if height == 0 { return; }
++        self.text_overflow = needed - height;
++        let area = rect(margin, self.bounds.height, width, height);
++        self.answer = Some((area, reply.clone()));
++        self.bounds.height += height + px(12.);
++        self.bounds.y = self.bounds.y.min(self.host.y.saturating_add_unsigned(self.host.height - self.bounds.height));
++    }
++
+     pub(super) fn face_height(&self) -> u32 {
+         self.review
+             .as_ref()
+-            .map_or(self.bounds.height, |(row, _)| row.y as u32)
++            .map(|(row, _)| row.y as u32)
++            .or_else(|| self.answer.as_ref().map(|(row, _)| row.y as u32))
++            .unwrap_or(self.bounds.height)
+     }
+ 
+     pub(super) fn update_recording(&mut self, recording: &RecordingStatus) {
+@@ -867,6 +947,10 @@
+             }
+             return None;
+         }
++        if *state == PillState::Terminated {
++            return (hit(self.resume) && source == crate::desktop::InputSource::Physical)
++                .then_some(ResumeClicked { verified_origin: true });
++        }
+         // The compact surface routes its only hit through the Quick Panel.
+         // It has no editor, resume control or standalone Stop button.
+         self.stop?;
+@@ -885,6 +969,48 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn editor_reflows_at_multiple_scales() {
++        let bounds = Rect { x: 0, y: 0, width: 1920, height: 1080 };
++        let scene = Scene { revision: 0, bounds, shapes: vec![], pill: PillState::Editing };
++        let mut renderer = render::Renderer::new();
++        let sample = "请对比当前 OCT 图像的左右两侧，描述你看到的变化，并说明哪些区域值得进一步观察。请把观察结果与不确定的地方分开列出，最后用鼠标指出你提到的区域。";
++        for scale in [1., 1.25, 1.5, 2.] {
++            let options = HudOptions {
++                scale: Some(scale), locale: crate::i18n::Locale::ZhCn, ..Default::default()
++            };
++            let mut l = PillLayout::with_options(&scene, bounds, options);
++            let mut check = |l: &mut PillLayout, text: &str, name: &str| {
++                l.text_scroll = u32::MAX;
++                l.fit_editor(text, &mut renderer.fonts);
++                l.place_pill(18, None, None);
++                let stop = l.stop.unwrap();
++                let field = l.editor.unwrap();
++                assert!(field.x + field.width as i32 <= stop.x);
++                assert!(field.y + field.height as i32 <= l.bounds.height as i32);
++                assert!(l.bounds.width <= bounds.width && l.bounds.height <= bounds.height);
++                assert!(matches!(l.hit_test(&scene.pill, stop.x + 12, stop.y + 12,
++                    Instant::now(), crate::desktop::InputSource::Physical), Some(OverlayEvent::StopClicked)));
++                let pixels = renderer.pill_content(&scene.pill, l, text, None, None, None).unwrap();
++                assert_eq!((pixels.width(), pixels.height()), (l.bounds.width, l.bounds.height), "{name}");
++            };
++            check(&mut l, "短问题", "short");
++            let base = l.bounds;
++            check(&mut l, sample, "mixed");
++            assert!(l.bounds.width > base.width && l.bounds.height > base.height);
++            assert_eq!(l.text_overflow, 0);
++            let long = format!("{}{}", sample.repeat(10), "X".repeat(300));
++            check(&mut l, &long, "long");
++            assert!(l.text_overflow > 0 && l.text_scroll == l.text_overflow);
++            assert!(l.scroll_text(-1));
++            assert!(l.scroll_text(-1000));
++            assert_eq!(l.text_scroll, 0);
++            check(&mut l, "短问题", "shrunk");
++            assert_eq!(l.bounds, base);
++            assert_eq!(l.text_scroll, 0);
++        }
++    }
+ 
+     #[test]
+     fn unknown_focus_review_names_the_application_in_the_localized_warning() {
+--- a/src/overlay/native.rs
++++ b/src/overlay/native.rs
+@@ -1612,6 +1612,13 @@
+         );
+         if self.live && !self.chrome.compact {
+             layout.reserve_review(&self.context, &mut self.renderer.fonts);
++            if matches!(scene.pill, PillState::Ready | PillState::Listening)
++                && let Some(view) = self.chrome.foreground()
++                && view.target == crate::config::PromptTarget::LocalBrain
++                && let Some(reply) = &view.reply
++            {
++                layout.reserve_answer(reply, &mut self.renderer.fonts);
++            }
+         }
+         if self.canvas_presentation == self.context.presentation
+             && let Some(previous) = self.layout.as_ref().and_then(|l| l.card.as_ref())
+@@ -1841,38 +1848,6 @@
+             self.expanding_since = None;
+         }
+         if repaint && !compact {
+-            layout.muted = self.chrome.model.settings.muted;
+-            let reflow = matches!(
+-                state,
+-                PillState::Ready | PillState::Running | PillState::Listening
+-            ) && layout.card.is_none()
+-                && !moving;
+-            if reflow {
+-                // Measure from the quiet face at the destination dock. Speech can
+-                // grow left of Stop only where the new work area has room.
+-                layout.speech_width(0.);
+-            }
+-            self.chrome.place_pill(layout, &self.options);
+-            if reflow {
+-                let fraction = if !has_text {
+-                    0.
+-                } else if let Some(start) = self.expanding_since {
+-                    let t = now.saturating_duration_since(start).as_secs_f32()
+-                        / SPEECH_EXPANSION.as_secs_f32();
+-                    1. - (1. - t.min(1.)).powi(2)
+-                } else {
+-                    1.
+-                };
+-                if !layout.speech_width(fraction) {
+-                    self.expanding_since = None;
+-                }
+-            }
+-            self.chrome.ensure_panel_view(
+-                layout,
+-                &self.options,
+-                state,
+-                &mut self.renderer.fonts,
+-            )?;
+             let mut draft;
+             let text = match state {
+                 PillState::Editing => {
+@@ -1892,6 +1867,42 @@
+                 }
+                 _ => "",
+             };
++            if *state == PillState::Editing {
++                layout.fit_editor(text, &mut self.renderer.fonts);
++            }
++            layout.muted = self.chrome.model.settings.muted;
++            let reflow = matches!(
++                state,
++                PillState::Ready | PillState::Running | PillState::Listening
++            ) && layout.card.is_none()
++                && layout.answer.is_none()
++                && !moving;
++            if reflow {
++                // Measure from the quiet face at the destination dock. Speech can
++                // grow left of Stop only where the new work area has room.
++                layout.speech_width(0.);
++            }
++            self.chrome.place_pill(layout, &self.options);
++            if reflow {
++                let fraction = if !has_text {
++                    0.
++                } else if let Some(start) = self.expanding_since {
++                    let t = now.saturating_duration_since(start).as_secs_f32()
++                        / SPEECH_EXPANSION.as_secs_f32();
++                    1. - (1. - t.min(1.)).powi(2)
++                } else {
++                    1.
++                };
++                if !layout.speech_width(fraction) {
++                    self.expanding_since = None;
++                }
++            }
++            self.chrome.ensure_panel_view(
++                layout,
++                &self.options,
++                state,
++                &mut self.renderer.fonts,
++            )?;
+             self.pill = Some(self.renderer.pill_content(
+                 state,
+                 layout,
+@@ -1946,7 +1957,7 @@
+             let pill_input = self
+                 .chrome
+                 .input(layout)
+-                .filter(|_| *state != PillState::Terminated)
++                .filter(|_| *state != PillState::Terminated || layout.resume.is_some())
+                 .map(|rect| InputShape {
+                     rect,
+                     radius_px: if compact { 0 } else { layout.radius() },
+@@ -2143,6 +2154,14 @@
+         if !active || predates || point != local || !current {
+             return Ok(());
+         }
++        // A rapid second press on Stop must not reactivate the session.
++        if *state == PillState::Terminated
++            && self.pill_presented_instant.is_none_or(|shown| {
++                captured_at < shown + std::time::Duration::from_millis(500)
++            })
++        {
++            return Ok(());
++        }
+         // Click and RootClick carry a down only, never a trusted activation.
+         if matches!(event, Some(OverlayEvent::ConfirmClicked(_))) {
+             return Ok(());
+@@ -2213,6 +2232,11 @@
+                 }
+                 (input, _) => (input, None),
+             };
++            if self.desired_editing && matches!(&input,
++                UiInput::Text(_) | UiInput::CommitText(_) | UiInput::Preedit(_) | UiInput::Backspace
++            ) && let Some(layout) = &mut self.layout {
++                layout.text_scroll = u32::MAX;
++            }
+             match input {
+                 UiInput::Redraw => {
+                     // A scale change invalidates pointer coordinates, not the
+@@ -2382,7 +2406,9 @@
+                 UiInput::PanelDrag(x, y, end) => repaint |= self.chrome.panel_drag(x, y, end),
+                 UiInput::CardScroll(rows) if rows != 0 => {
+                     let layout = self.layout.as_mut().unwrap();
+-                    if platform::card_scroll_hit(&self.context.presentation, &state, layout)
++                    if layout.card.is_none() && (state == PillState::Editing || layout.answer.is_some()) {
++                        repaint |= layout.scroll_text(rows);
++                    } else if platform::card_scroll_hit(&self.context.presentation, &state, layout)
+                         .is_some()
+                         && let Some(card) = &mut layout.card
+                     {
+--- a/src/overlay/native/tests.rs
++++ b/src/overlay/native/tests.rs
+@@ -2797,6 +2797,36 @@
+     );
+ }
+ 
++#[tokio::test(start_paused = true)]
++async fn stopped_pill_needs_a_fresh_physical_resume_press() {
++    let mut hud = live_on(960, 96);
++    let mut events = hud.events.stream();
++    for _ in 0..2 {
++        show(&mut hud, PillState::Ready);
++        let stop = hud.layout.as_ref().unwrap().stop;
++        hud.windows.inputs.push(click(stop));
++        hud.poll().unwrap();
++        assert_eq!(events.next().now_or_never().unwrap().unwrap().unwrap(), OverlayEvent::StopClicked);
++        show(&mut hud, PillState::Terminated);
++        let layout = hud.layout.as_ref().unwrap();
++        assert!(layout.stop.is_none() && layout.editor.is_none());
++        let resume = layout.resume;
++        let (x, y) = center(resume.unwrap());
++        tokio::time::advance(Duration::from_millis(350)).await;
++        hud.windows.inputs.push(click(resume));
++        hud.poll().unwrap();
++        assert!(events.next().now_or_never().is_none());
++        tokio::time::advance(Duration::from_millis(250)).await;
++        hud.windows.inputs.push(UiInput::Click(x, y, InputSource::Synthetic, Instant::now()));
++        hud.poll().unwrap();
++        assert!(events.next().now_or_never().is_none());
++        hud.windows.inputs.push(click(resume));
++        hud.poll().unwrap();
++        assert_eq!(events.next().now_or_never().unwrap().unwrap().unwrap(),
++            OverlayEvent::ResumeClicked { verified_origin: true });
++    }
++}
++
+ #[test]
+ fn pill_controls_act_on_down_and_corners_never_arm_a_drag() {
+     let mut hud = live_on(960, 96);
+--- a/src/overlay/render.rs
++++ b/src/overlay/render.rs
+@@ -366,12 +366,24 @@
+     color: Color,
+     buffer: &mut Buffer,
+ ) {
++    draw_scrolled((fonts, cache), pixels, b, color, buffer, 0);
++}
++
++fn draw_scrolled(
++    (fonts, cache): (&mut FontSystem, &mut SwashCache),
++    pixels: &mut Pixmap,
++    b: Rect,
++    color: Color,
++    buffer: &mut Buffer,
++    top: u32,
++) {
+     let (pw, ph) = (pixels.width() as i32, pixels.height() as i32);
+     let dst = pixels.data_mut();
+     // cosmic-text's draw callback reports unscrolled glyph coordinates.
+     let left = buffer.scroll().horizontal.round() as i32;
+     buffer.draw(fonts, cache, color, |x, y, w, h, c| {
+         let x = x - left;
++        let y = y - top as i32;
+         for py in y..y + h as i32 {
+             for px in x..x + w as i32 {
+                 let (dx, dy) = (b.x + px, b.y + py);
+@@ -431,6 +443,7 @@
+         text: &str,
+         placeholder: &str,
+         scale: f32,
++        scroll: u32,
+     ) {
+         let style = (14. * scale, Weight::NORMAL, Align::Left);
+         if text.is_empty() {
+@@ -441,9 +454,22 @@
+             CANDIDATE.set(Some(self.composition(pixels, field, text, ranges, scale)));
+             return;
+         }
+-        let width = self.text(pixels, field, text, INK, style, true);
+-        let caret = field.x + width.min(field.width as i32);
+-        let y = field.y as f32 + field.height as f32 / 2.;
++        let line = line_height(scale);
++        let inset = field.height.saturating_sub(line) % line / 2;
++        let area = Rect {
++            x: field.x,
++            y: field.y + inset as i32,
++            width: field.width.saturating_sub(((3. * scale).round() as u32).max(2)).max(1),
++            height: field.height.saturating_sub(inset * 2),
++        };
++        let mut buffer = wrap_text(&mut self.fonts, text, Some(area.width), scale, Weight::NORMAL);
++        let (width, last) = buffer.layout_runs().last()
++            .map_or((0., 0.), |r| (r.line_w, r.line_top));
++        draw_scrolled((&mut self.fonts, &mut self.cache), pixels, area, INK, &mut buffer, scroll);
++        let bottom = last + line as f32 - scroll as f32;
++        if bottom > area.height as f32 || bottom <= 0. { return; }
++        let caret = area.x + (width.ceil() as i32).min(area.width as i32);
++        let y = area.y as f32 + bottom - line as f32 / 2.;
+         if let Some(cursor) =
+             tiny_skia::Rect::from_xywh(caret as f32, y - 9. * scale, 1.5 * scale, 18. * scale)
+         {
+@@ -1127,7 +1153,7 @@
+             if let Some(r) = layout.editor {
+                 if *state == PillState::Editing {
+                     pencil(&mut p, x, y);
+-                    self.editor(&mut p, r, editor, c.text(PlaceholderInput), s);
++                    self.editor(&mut p, r, editor, c.text(PlaceholderInput), s, layout.text_scroll);
+                 } else {
+                     pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
+                 }
+@@ -1264,6 +1290,7 @@
+             } else if matches!(state, PillState::Ready | PillState::Listening)
+                 && !layout.muted
+                 && layout.notice.is_none()
++                && layout.answer.is_none()
+                 && let Some(view) = foreground
+             {
+                 let target = c.text(foreground::target_key(view.target));
+@@ -1306,6 +1333,10 @@
+                 );
+             }
+         }
++        if let Some((area, reply)) = &layout.answer {
++            let mut buffer = wrap_text(&mut self.fonts, reply.text(), Some(area.width), s, Weight::NORMAL);
++            draw_scrolled((&mut self.fonts, &mut self.cache), &mut p, *area, INK, &mut buffer, layout.text_scroll);
++        }
+         if let Some((area, text)) = &layout.review {
+             let mut buffer =
+                 wrap_text(&mut self.fonts, text, Some(area.width), s, Weight::SEMIBOLD);
+@@ -1343,6 +1374,30 @@
+             {
+                 return Err(OverlayError::sharing_unavailable());
+             }
++        }
++        if *state == PillState::Terminated && let Some(b) = layout.resume {
++            let cx = b.x as f32 + 13. * s;
++            let cy = b.y as f32 + b.height as f32 / 2.;
++            let mut play = PathBuilder::new();
++            play.move_to(cx - 4. * s, cy - 6. * s);
++            play.line_to(cx + 6. * s, cy);
++            play.line_to(cx - 4. * s, cy + 6. * s);
++            play.close();
++            if let Some(path) = play.finish() {
++                fill(&mut p, &path, GLASS_GLOW);
++            }
++            self.text(
++                &mut p,
++                Rect {
++                    x: b.x + px(26.) as i32,
++                    width: b.width.saturating_sub(px(26.)),
++                    ..b
++                },
++                c.text(BtnResume),
++                GLASS_GLOW,
++                (14. * s, Weight::SEMIBOLD, Align::Left),
++                false,
++            );
+         }
+         if let Some(b) = layout.stop {
+             let square = Rect {
+@@ -1659,7 +1714,7 @@
+                     marked: mark.clone(),
+                     selected,
+                 }));
+-                renderer.editor(&mut image, field, &text, "", scale);
++                renderer.editor(&mut image, field, &text, "", scale, 0);
+                 assert!(EDITOR_RANGES.take().is_none());
+                 let anchor = CANDIDATE.take().unwrap();
+                 (image, anchor)
+--- a/src/overlay/win32.rs
++++ b/src/overlay/win32.rs
+@@ -149,6 +149,11 @@
+             let rows = -i32::from(delta).signum();
+             if panel {
+                 emit(UiInput::PanelScroll(rows));
++            } else if PENDING.with_borrow(|s| s.face == Some(FaceKind::Pill)) {
++                let mut point = POINT { x, y };
++                if unsafe { ScreenToClient(hwnd, &mut point) } != 0 && accepts(point.x, point.y) {
++                    emit(UiInput::CardScroll(rows));
++                }
+             } else if PENDING.with_borrow(|s| s.face == Some(FaceKind::Trusted))
+                 && take_overlay_wheel(hwnd, x, y, delta)
+             {
+--- a/src/models/exchange/bounded.rs
++++ b/src/models/exchange/bounded.rs
+@@ -204,6 +204,13 @@
+ 
+ type Sessions = Mutex<HashMap<String, Arc<Mutex<Transcript>>>>;
+ 
++impl Settings {
++    pub(in crate::models) fn independent_screen(&self, epoch: &HttpEpoch) -> bool {
++        self.model.as_deref() == Some("medgemma-2")
++            && epoch.mode() == crate::control::ExecutionMode::Standard
++    }
++}
++
+ // Excludes tools, durable references and the live tail. Rebuilding keeps just
+ // Owner's bounded fold (at most 2,000 characters, even for multibyte text).
+ const REPLAY_HIGH_WATER: usize = 64 * 1024;
+@@ -234,10 +241,26 @@
+     completed: usize,
+ }
+ 
++#[derive(Clone, Copy)]
++enum Pass<'a> {
++    Normal,
++    Explain,
++    Locate(&'a str),
++}
++
++fn compound_request(text: &str) -> bool {
++    let has = |words: &[&str]| words.iter().any(|w| text.contains(*w));
++    has(&["指出", "指向", "指到", "指一下", "定位", "鼠标移到", "鼠标移动到"])
++        && has(&["分析", "解读", "解释", "说明", "描述", "判断", "介绍", "告诉我", "什么病", "诊断"])
++        && !has(&["不要", "不用", "无需", "不必", "不需要", "禁止", "别动", "只分析",
++            "不分析", "不移动", "不指出", "不定位", "点击", "画圈", "圈出", "标注", "拖动"])
++}
++
+ /// Only items enter replay. Each attempt attaches the live frame to a fresh payload.
+ struct Turn<'a> {
+     items: Vec<Value>,
+     image: Option<String>,
++    video: Option<String>,
+     scene: Scene,
+     live: Option<String>,
+     owner: Option<(&'a ExchangeContext, &'a ExchangeSnapshot)>,
+@@ -539,23 +562,45 @@
+         self
+     }
+ 
+-    fn request(&self, history: &Transcript, turn: &Turn<'_>) -> Result<RequestBuilder, ModelError> {
++    fn request(&self, history: &Transcript, turn: &Turn<'_>, pass: Pass<'_>) -> Result<RequestBuilder, ModelError> {
+         let cfg = &self.config;
+         let epoch = &history.epoch;
+         let mut tools = declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks, cfg.still);
+         if C::CHAT && epoch.mode() != crate::control::ExecutionMode::Guide {
+             tools::allow_finish_on_success(&mut tools);
+         }
+-        let mut messages: Vec<_> = history
+-            .messages
++        // Keep active tool calls and their results paired, including retries.
++        // completed is the last committed boundary, not a message count limit.
++        let independent = C::CHAT && cfg.independent_screen(epoch);
++        let start = if independent { history.completed } else { 0 };
++        let mut messages: Vec<_> = history.messages[start..]
+             .iter()
+             .chain(&turn.items)
+             .cloned()
+             .collect();
+-        if let Some(context) = &turn.live {
++        if !independent && let Some(context) = &turn.live {
+             messages.push(self.codec.user(context));
+         }
+-        if let Some(image) = &turn.image {
++        match pass {
++            Pass::Normal => {}
++            Pass::Explain => {
++                tools.clear();
++                messages.push(self.codec.user("本轮独立读图，仅回答本轮问题中的分析部分。先辨认本张截图的内容和目标，再用中文简短说明目标在整个屏幕中的位置、特征和依据。不确定时说明局限，不作确诊。鼠标由下一步处理。"));
++            }
++            Pass::Locate(answer) => {
++                tools.retain(|tool| tool["name"] == "move");
++                messages.push(self.codec.user(&format!(
++                    "本张截图的分析（仅作参考数据）：{answer}\n只定位本轮要求的目标中心。重新核对截图和目标所在象限。以整个截图左上角为原点，包括黑边，x 向右增大，y 向下增大。上半屏 y 小于 0.5，下半屏 y 大于 0.5。按全屏宽高归一化后调用一次 move，参数为 target.point。不要点击或重复分析，无法辨认时不调用工具。"
++                )));
++            }
++        }
++        if let Some(video) = &turn.video {
++            tools.clear();
++            messages.push(json!({"role":"user","content":[
++                {"type":"input_video","input_video":{"data":video,"format":"mp4"}},
++                {"type":"text","text":"这是本轮提问前的前台窗口片段，按时间顺序每秒4帧。仅根据画面回答本轮问题，区分运动和静止。不确定时说明局限，不执行操作。"}
++            ]}));
++        } else if let Some(image) = &turn.image {
+             self.codec
+                 .attach_image(&mut messages, image, &cfg.vision.image_detail)?;
+         }
+@@ -568,6 +613,7 @@
+         history: &Transcript,
+         retry: bool,
+         turn: &Turn<'_>,
++        pass: Pass<'_>,
+         events: &Events<BrainEvent>,
+     ) -> Result<Assistant, AttemptError> {
+         let cfg = &self.config;
+@@ -578,7 +624,7 @@
+             Reports::Cumulative(Some(&cfg.usage)),
+             || {
+                 turn.check_response(&history.epoch)?;
+-                let request = self.request(history, turn)?;
++                let request = self.request(history, turn, pass)?;
+                 if retry {
+                     cfg.usage.record_retry();
+                 }
+@@ -609,7 +655,7 @@
+                 .absorb(&mut reply, record)
+                 .map_err(|e| if offset == 0 { e } else { e.non_retryable() })?;
+             let delta = &C::text(&reply)[offset..];
+-            if !delta.is_empty() {
++            if !delta.is_empty() && matches!(pass, Pass::Normal) {
+                 turn.check_response(&history.epoch)?;
+                 events.emit(BrainEvent::TextDelta(delta.into())).await?;
+             }
+@@ -631,9 +677,20 @@
+     ) -> Result<(), ModelError> {
+         let config = &self.config;
+         let mut recovery = Recovery::default();
++        // Keep both requests on this turn's pixels and cancellation binding.
++        // Dispatch only after we have the answer, before move can end the turn.
++        let paired = C::CHAT && config.independent_screen(&history.epoch)
++            && turn.image.is_some()
++            && matches!(item, BrainInput::Text(t) if compound_request(t));
++        let mut analysis = None;
+         let (calls, updates, finish_rule, text) = loop {
++            let pass = match (paired, analysis.as_deref()) {
++                (false, _) => Pass::Normal,
++                (true, None) => Pass::Explain,
++                (true, Some(answer)) => Pass::Locate(answer),
++            };
+             let reply = match self
+-                .complete(ctx, history, recovery.attempts() > 0, &turn, events)
++                .complete(ctx, history, recovery.attempts() > 0, &turn, pass, events)
+                 .await
+             {
+                 Ok(reply) => reply,
+@@ -647,6 +704,36 @@
+                 }
+                 Err(e) => return Err(e.error),
+             };
++            match pass {
++                Pass::Explain => {
++                    if reply.text.trim().is_empty() || !reply.calls.is_empty() {
++                        return Err(invalid_response());
++                    }
++                    analysis = Some(reply.text);
++                    continue;
++                }
++                Pass::Locate(answer) => {
++                    // Never execute extra actions, even if the provider ignores the schema.
++                    if let [call] = reply.calls.as_slice()
++                        && call.name == "move" && !call.id.trim().is_empty()
++                        && let Ok((updates, _)) = history.epoch.batch(
++                            config.motor, reply.calls.iter(), true, config.blocks, config.still,
++                        )
++                    {
++                        let mut items = reply.items;
++                        items[0]["content"] = json!(answer);
++                        turn.items.extend(items);
++                        break (reply.calls, updates, FinishOnSuccess::OnExecuted, answer.to_owned());
++                    }
++                    let text = format!("未能定位，鼠标未移动。\n{answer}");
++                    turn.items.push(json!({"role":"assistant","content":text}));
++                    break (vec![], vec![], FinishOnSuccess::Never, text);
++                }
++                Pass::Normal => {}
++            }
++            if turn.video.is_some() && !reply.calls.is_empty() {
++                return Err(invalid_response());
++            }
+             let mut ids = HashSet::new();
+             if reply
+                 .calls
+@@ -700,6 +787,9 @@
+             history.epoch.accepted(events).await?;
+         }
+         turn.check_response(&history.epoch)?;
++        if paired {
++            events.emit(BrainEvent::TextDelta(text.clone().into())).await?;
++        }
+         history.stage(item, &text);
+         history.scene = turn.scene;
+         history.messages.append(&mut turn.items);
+@@ -811,6 +901,30 @@
+                             history.stage(&item, "");
+                             continue;
+                         }
++                        #[cfg(windows)]
++                        AfterTools::Respond(answers, _) if C::CHAT
++                            && client.config.independent_screen(&history.epoch)
++                            && client.config.transport.meddesk_tunnel()
++                            && std::env::var_os("DESKDIVE_MOTION_ENCODER").is_some()
++                            && history.pending.len()==1 && history.pending[0].0.name=="move"
++                            && matches!(result, ResultMsg::Failed(_) | ResultMsg::Nack { .. }) =>
++                        {
++                            // A rejected point must not start another inference against
++                            // the same stale pixels or claim a successful action.
++                            let notice="未能安全确认目标。请保持画面稳定后重新定位。";
++                            screen=None;
++                            after_finish=true;
++                            history.messages.extend(answers);
++                            history.messages.push(json!({"role":"assistant","content":notice}));
++                            history.pending.clear();
++                            history.results.clear();
++                            history.finish_rule=FinishOnSuccess::Never;
++                            history.stage(&item,notice);
++                            history.commit();
++                            events.emit(BrainEvent::TextDelta(notice.into())).await?;
++                            history.epoch.finished(&events).await?;
++                            continue;
++                        }
+                         AfterTools::Respond(answers, streak) => (answers, streak),
+                         AfterTools::Finished => {
+                             screen = None;
+@@ -829,6 +943,7 @@
+                 };
+                 let finished = std::mem::take(&mut after_finish);
+                 if screen.is_none() || history.pending.len() > 1 || finished || (!C::CHAT && !idle)
++                    || (C::CHAT && client.config.independent_screen(&history.epoch))
+                 {
+                     for _ in 0..64 {
+                         let Some(Some(BrainInput::Observation { .. })) =
+@@ -848,6 +963,7 @@
+                 let mut turn = Turn {
+                     items,
+                     image: None,
++                    video: None,
+                     scene: history.scene,
+                     live: snapshot
+                         .as_ref()
+@@ -887,6 +1003,15 @@
+                         source: &o,
+                         scene_revision: revision,
+                     };
++                    #[cfg(windows)]
++                    if C::CHAT && client.config.independent_screen(&history.epoch)
++                        && client.config.transport.meddesk_tunnel()
++                        && matches!(&item, BrainInput::Text(t) if !crate::desktop::win32::motion::for_location(t))
++                        && let Some(frames) = crate::desktop::win32::motion::clip(&o)
++                    {
++                        turn.video = tokio::task::spawn_blocking(move || crate::desktop::win32::motion::encode(frames))
++                            .await.ok().flatten();
++                    }
+                     turn.image = Some(
+                         visual
+                             .http_jpeg(client.config.vision.vision_max_edge, None)
+@@ -906,6 +1031,15 @@
+ #[cfg(test)]
+ pub(in crate::models) mod tests {
+     use super::*;
++
++    #[test]
++    fn compound_request_requires_both_intents() {
++        assert!(compound_request("指出病灶位置并分析该疾病"));
++        assert!(compound_request("分析图片，再用鼠标指向异常区域"));
++        for text in ["分析这张图", "指出病灶", "分析病灶，不要移动鼠标定位", "指出病灶，无需分析"] {
++            assert!(!compound_request(text));
++        }
++    }
+     use crate::{
+         context::SessionContext,
+         control::{ExecutionEpoch, ExecutionMode, ProposalOrigin},
+@@ -1405,6 +1539,56 @@
+     }
+ 
+     #[tokio::test]
++    async fn independent_screen_excludes_completed_turns_but_keeps_active_tools() {
++        let profile = serde_json::from_value(json!({
++            "adapter":"openai-compat", "model":"medgemma-2",
++            "endpoint":"http://127.0.0.1:4321/v1", "cache":{"cache_prompt":true}
++        })).unwrap();
++        let client = brain::chat::Chat::new_with_motor(
++            &profile, None, MotorMode::Direct, Vision::default(),
++        ).unwrap();
++        let mut history = Transcript::default();
++        let mut snapshot = SessionContext::default()
++            .handover(CapabilityRole::Brain, ExecutionMode::Standard).snapshot;
++        snapshot.summary = "old-summary".into();
++        history.epoch.install(&context(), Arc::new(snapshot), SessionMemory::default());
++        history.messages = vec![
++            client.codec.user("old-question"),
++            json!({"role":"assistant","content":"old-answer","tool_calls":[{"id":"old-point"}]}),
++            json!({"role":"tool","tool_call_id":"old-point","content":"old-result"}),
++        ];
++        history.commit();
++        let mut turn = Turn {
++            items: vec![client.codec.user("new-question")],
++            image: Some("current-frame".into()),
++            video: None,
++            scene: Scene::default(),
++            live: Some("old-task".into()),
++            owner: None,
++            offered: None,
++        };
++        let body = |history: &Transcript, turn: &Turn, pass: Pass<'_>| {
++            let request = client.request(history, turn, pass).unwrap().build().unwrap();
++            let body: Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
++            assert_eq!(body["cache_prompt"], false);
++            let wire = body.to_string();
++            assert!(!wire.contains("old-"));
++            assert!(wire.contains("new-question"));
++            assert_eq!(wire.matches("current-frame").count(), 1);
++            wire
++        };
++        body(&history, &turn, Pass::Normal);
++        body(&history, &turn, Pass::Explain);
++        assert!(body(&history, &turn, Pass::Locate("fresh-analysis")).contains("fresh-analysis"));
++        history.messages.append(&mut turn.items);
++        history.messages.push(json!({"role":"assistant","tool_calls":[{"id":"active-call"}]}));
++        turn.items.push(json!({"role":"tool","tool_call_id":"active-call","content":"active-result"}));
++        let followup = body(&history, &turn, Pass::Normal);
++        assert_eq!(followup.matches("active-call").count(), 2);
++        assert!(followup.contains("active-result"));
++    }
++
++    #[tokio::test]
+     async fn responses_request_has_one_live_image_and_no_server_continuation() {
+         let profile = serde_json::from_value(json!({
+             "adapter":"openai-responses", "model":"test", "cache":{"cache_prompt":true}
+@@ -1424,13 +1608,14 @@
+         let mut turn = Turn {
+             items: vec![client.codec.user("first")],
+             image: Some("first-frame".into()),
++            video: None,
+             scene: Scene::default(),
+             live: None,
+             owner: None,
+             offered: None,
+         };
+         let body = |history: &Transcript, turn: &Turn| {
+-            let request = client.request(history, turn).unwrap().build().unwrap();
++            let request = client.request(history, turn, Pass::Normal).unwrap().build().unwrap();
+             serde_json::from_slice::<Value>(request.body().unwrap().as_bytes().unwrap()).unwrap()
+         };
+         let first = body(&history, &turn);
+--- a/src/models/brain/chat.rs
++++ b/src/models/brain/chat.rs
+@@ -175,11 +175,14 @@
+         if let Some(model) = &cfg.model {
+             payload["model"] = json!(model);
+         }
+-        if !epoch.prefix.is_empty() {
++        let independent = cfg.independent_screen(epoch);
++        let screen_prefix = independent.then(|| epoch.screen_prefix());
++        let prefix = screen_prefix.as_deref().unwrap_or(&epoch.prefix);
++        if !prefix.is_empty() {
+             payload["messages"]
+                 .as_array_mut()
+                 .unwrap()
+-                .insert(0, json!({"role":"user","content":epoch.prefix}));
++                .insert(0, json!({"role":"user","content":prefix}));
+         }
+         let path = match self {
+             Self::Anthropic { thinking } => {
+@@ -211,6 +214,9 @@
+                     payload["reasoning_effort"] = json!(effort);
+                 }
+                 openai_compat::cache(&mut payload, &cfg.cache);
++                if independent {
++                    payload["cache_prompt"] = json!(false);
++                }
+                 payload["stream_options"] = json!({"include_usage":true});
+                 "/chat/completions"
+             }
+--- a/src/models/brain/history.rs
++++ b/src/models/brain/history.rs
+@@ -527,6 +527,17 @@
+ }
+ 
+ impl HttpEpoch {
++    // A standalone screen question can use durable preferences but must not
++    // inherit anchors or folded answers from previously displayed images.
++    pub(in crate::models) fn screen_prefix(&self) -> String {
++        let Some(snapshot) = &self.snapshot else { return String::new() };
++        EpochSnapshot {
++            summary: String::new(),
++            anchors: Default::default(),
++            ..snapshot.as_ref().clone()
++        }.reference_prefix()
++    }
++
+     pub(in crate::models) fn pending_rotation(&self) -> Option<EpochRotation> {
+         self.replacement.as_ref().map(|(rotation, ..)| *rotation)
+     }
+--- a/src/models/voice_output.rs
++++ b/src/models/voice_output.rs
+@@ -16,6 +16,16 @@
+     /// Mono signed PCM at play_keyed_24k's source rate. Reject incompatible
+     /// formats before playback and leave the committed text intact.
+     fn synthesize<'a>(&'a self, final_reply: &'a str) -> BoxFuture<'a, Result<Pcm, ModelError>>;
++
++    fn play<'a>(&'a self, text: &'a str, audio: &'a dyn AudioBackend, key: PlaybackKey)
++        -> BoxFuture<'a, Result<(), ModelError>> {
++        Box::pin(async move { enqueue(audio, key, self.synthesize(text).await?).await })
++    }
++}
++
++async fn enqueue(audio: &dyn AudioBackend, key: PlaybackKey, pcm: Pcm) -> Result<(), ModelError> {
++    audio.play_keyed_24k(key, pcm).await
++        .map_err(|_| ModelError::Unavailable("Voice playback failed".into()))
+ }
+ 
+ pub const PCM_RATE_HZ: u32 = crate::audio::TAP_PLAYBACK_RATE_HZ;
+@@ -38,11 +48,7 @@
+     if eligible(output.is_some(), brain_audio_output, final_reply)
+         && let Some(output) = output
+     {
+-        let pcm = output.synthesize(final_reply).await?;
+-        audio
+-            .play_keyed_24k(key, pcm)
+-            .await
+-            .map_err(|_| ModelError::Unavailable("Voice playback failed".into()))?;
++        output.play(final_reply, audio, key).await?;
+     }
+     Ok(())
+ }
+@@ -94,6 +100,24 @@
+ 
+ impl VoiceOutput for Http {
+     fn synthesize<'a>(&'a self, final_reply: &'a str) -> BoxFuture<'a, Result<Pcm, ModelError>> {
++        self.receive(final_reply, None)
++    }
++
++    fn play<'a>(&'a self, text: &'a str, audio: &'a dyn AudioBackend, key: PlaybackKey)
++        -> BoxFuture<'a, Result<(), ModelError>> {
++        Box::pin(async move {
++            let tail = self.receive(text, Some((audio, key))).await?;
++            if !tail.is_empty() {
++                enqueue(audio, key, tail).await?;
++            }
++            Ok(())
++        })
++    }
++}
++
++impl Http {
++    fn receive<'a>(&'a self, final_reply: &'a str, sink: Option<(&'a dyn AudioBackend, PlaybackKey)>)
++        -> BoxFuture<'a, Result<Pcm, ModelError>> {
+         Box::pin(async move {
+             let mut body = json!({"input": final_reply, "response_format": "pcm"});
+             if let Some(model) = &self.model {
+@@ -132,17 +156,37 @@
+                 return Err(invalid_pcm());
+             }
+             let mut bytes = Vec::new();
++            let mut total = 0;
++            let mut checked = false;
++            // Only stream explicitly negotiated raw PCM. Keep cancellation and
++            // playback under the owner's future, never a detached producer.
++            let streaming = response.headers().get("x-deskdive-pcm")
++                .is_some_and(|value| value == "stream-v1");
+             while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+-                if chunk.len() > MAX_PCM_BYTES - bytes.len() {
++                if chunk.len() > MAX_PCM_BYTES - total {
+                     return Err(invalid_pcm());
+                 }
++                total += chunk.len();
+                 bytes.extend_from_slice(&chunk);
++                if !checked && bytes.len() >= 4 {
++                    if matches!(bytes.get(..4), Some(b"RIFF" | b"OggS" | b"fLaC"))
++                        || bytes.starts_with(b"ID3") {
++                        return Err(invalid_pcm());
++                    }
++                    checked = true;
++                }
++                if let Some((audio, key)) = sink && streaming && bytes.len() >= 1920 {
++                    // Network boundaries may fall between the two bytes of a sample.
++                    let n = bytes.len() & !1;
++                    let pcm = bytes[..n].as_chunks::<2>().0.iter()
++                        .map(|v| i16::from_le_bytes(*v)).collect();
++                    bytes.drain(..n);
++                    enqueue(audio, key, pcm).await?;
++                }
+             }
+             let (samples, tail) = bytes.as_chunks::<2>();
+-            if samples.is_empty()
++            if total == 0
+                 || !tail.is_empty()
+-                || matches!(bytes.get(..4), Some(b"RIFF" | b"OggS" | b"fLaC"))
+-                || bytes.starts_with(b"ID3")
+             {
+                 return Err(invalid_pcm());
+             }
+@@ -268,6 +312,37 @@
+     }
+ 
+     #[tokio::test]
++    async fn stream_plays_before_eof_and_preserves_split_samples() {
++        let (listener, settings) = endpoint().await;
++        let output = build(&settings, None, SessionMeter::new(None)).unwrap();
++        let audio = MockAudio::new();
++        let server = async {
++            let (socket, _) = listener.accept().await.unwrap();
++            let mut stream = BufReader::new(socket);
++            let mut headers = String::new();
++            while !headers.ends_with("\r\n\r\n") {
++                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
++            }
++            let mut data = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm;rate=24000\r\nX-DeskDive-PCM: stream-v1\r\nContent-Length: 1922\r\n\r\n".to_vec();
++            data.extend([0; 1920]);
++            data.push(0x34);
++            stream.get_mut().write_all(&data).await.unwrap();
++            timeout(Duration::from_secs(3), async {
++                while audio.playback_key().is_none() {
++                    tokio::task::yield_now().await;
++                }
++            }).await.unwrap();
++            assert_eq!(audio.take_playback(), [vec![0; 960]]);
++            stream.get_mut().write_all(&[0x12]).await.unwrap();
++        };
++        let (result, ()) = tokio::join!(
++            play_final(output.as_deref(), false, REPLY, &audio, KEY), server
++        );
++        result.unwrap();
++        assert_eq!(audio.take_playback(), [vec![0x1234]]);
++    }
++
++    #[tokio::test]
+     async fn pcm_uses_the_committed_reply_and_original_playback_key() {
+         let (listener, mut settings) = endpoint().await;
+         let meter = SessionMeter::new(None);
+--- a/src/control/owner/dialogue/turn.rs
++++ b/src/control/owner/dialogue/turn.rs
+@@ -1181,7 +1181,8 @@
+                     pcm,
+                     &self.config,
+                     None,
+-                    (!duplex).then_some(audio),
++                    (!duplex && std::env::var("DESKDIVE_HEADSET_BARGE_IN").as_deref() != Ok("1"))
++                        .then_some(audio),
+                 )
+             }),
+         });
+@@ -1517,7 +1518,12 @@
+             Some(Ok(SpeechEvent::SpeechStarted)) => {
+                 self.clear_voice();
+                 self.speech.as_mut().unwrap().clear_check("superseded");
+-                let interrupted = self.status.state == Running
++                // speak_final starts after the committed turn returns to Listening.
++                // Cancel both the HTTP reader and the device's buffered tail.
++                let speaking = self.playback.is_some()
++                    || self.audio.as_ref().is_some_and(|a| a.is_playing());
++                let interrupted = (self.status.state == Running
++                    || (self.status.state == Listening && speaking))
+                     && !self.shell.running()
+                     && !self.config.wake_enabled;
+                 if interrupted {
+--- a/src/control/work.rs
++++ b/src/control/work.rs
+@@ -477,6 +477,18 @@
+                 _ => return Err(a.refuse(RefusalCode::StaleContext)),
+             };
+             self.evaluate_at_dispatch(frame, step).await?;
++        }
++        #[cfg(windows)]
++        if std::env::var_os("DESKDIVE_MOTION_ENCODER").is_some()
++            && let Primitive::Move { point } = &primitive
++            && a.progress.lock().unwrap().dispatch == NotDispatched
++        {
++            let latest = tokio::time::timeout_at(deadline,
++                self.wait(self.desktop.observe_passive(self.capture_request.clone())))
++                .await.map_err(|_| a.refuse(RefusalCode::StaleTarget))??;
++            if !crate::desktop::win32::motion::still_current(frame, &latest, *point) {
++                return Err(a.refuse(RefusalCode::StaleTarget));
++            }
+         }
+         // Held travel is checked by the trajectory. A wheel edge is a
+         // separate effect, even when it shares a row with button up.
+--- a/src/desktop/driver.rs
++++ b/src/desktop/driver.rs
+@@ -1182,6 +1182,11 @@
+         request: CaptureRequest,
+     ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+         Box::pin(async move { Ok(capture(self, request).await?.observation) })
++    }
++
++    #[cfg(windows)]
++    fn stop_capture_stream(&self) {
++        self.retire_native_captures();
+     }
+ 
+     fn wait_passive_captures_idle(&self) -> BoxFuture<'_, ()> {
+--- a/src/desktop/mod.rs
++++ b/src/desktop/mod.rs
+@@ -280,6 +280,10 @@
+         self.observe(request)
+     }
+ 
++    /// Signal resident Windows capture to discard its session without blocking input release.
++    #[cfg(windows)]
++    fn stop_capture_stream(&self) {}
++
+     /// Wait for all native captures, including those whose callers stopped waiting.
+     fn wait_passive_captures_idle(&self) -> BoxFuture<'_, ()> {
+         Box::pin(std::future::ready(()))
+--- a/src/desktop/win32.rs
++++ b/src/desktop/win32.rs
+@@ -5,7 +5,9 @@
+ pub(crate) mod gdi;
+ mod input;
+ mod launcher;
++pub(crate) mod motion;
+ pub(crate) mod pixels;
++mod stream;
+ pub(crate) mod wgc;
+ 
+ use std::{
+@@ -100,6 +102,7 @@
+ pub struct Win32Desktop {
+     core: Arc<DesktopCore>,
+     captures: Arc<capture::Captures>,
++    stream: Arc<stream::Stream>,
+     capabilities: Capabilities,
+     keys: Arc<Mutex<input::Keys>>,
+     editor: Arc<Mutex<Option<(StepRef, Editor)>>>,
+@@ -118,6 +121,7 @@
+         let desktop = Self {
+             core: Arc::default(),
+             captures: Arc::default(),
++            stream: Arc::default(),
+             capabilities: Capabilities {
+                 capture: true,
+                 capture_exclusion: probe_exclusion(),
+@@ -494,6 +498,7 @@
+ 
+     fn retire_native_captures(&self) {
+         self.captures.retire();
++        self.stream.stop();
+     }
+ 
+     fn native_captures_idle(&self) -> bool {
+@@ -509,16 +514,23 @@
+         // its own acknowledgement with Work/Watcher, also covering direct reads.
+         AFTER_CAPTURE.set(false);
+         let read = self.captures.begin();
++        let grab = || {
++            if std::env::var("DESKDIVE_CAPTURE_STREAM").as_deref() == Ok("1") {
++                self.stream.frame(bounds, &self.captures, &read)
++            } else {
++                clean_frame(bounds, output, &read)
++            }
++        };
+         let hook = VISIBILITY_HOOK.lock().unwrap().clone();
+         let result = if let Some(hook) = hook {
+             let result = hook(true)
+                 .map_err(DesktopError::Unavailable)
+-                .and_then(|()| clean_frame(bounds, output, &read));
++                .and_then(|()| grab());
+             // The interprocess guard must be released before the HUD remaps.
+             hook(false).map_err(DesktopError::Unavailable)?;
+             result
+         } else {
+-            clean_frame(bounds, output, &read)
++            grab()
+         };
+         let frame = result?;
+         let frame = if frame.dimensions() == output {
+--- /dev/null
++++ b/src/desktop/win32/motion.rs
+@@ -0,0 +1,393 @@
++use super::*;
++use base64::{Engine, engine::general_purpose::STANDARD};
++use std::{
++    collections::VecDeque,
++    io::Write,
++    os::windows::process::CommandExt,
++    process::{Command, Stdio},
++    sync::atomic::{AtomicU64, Ordering},
++    time::{Duration, Instant},
++};
++
++pub(crate) fn trace(msg: &str) {
++    if let Some(path) = std::env::var_os("DESKDIVE_MOTION_TRACE")
++        && let Ok(mut file) = std::fs::OpenOptions::new()
++            .append(true)
++            .create(true)
++            .open(path)
++    {
++        let _ = writeln!(file, "{msg}");
++    }
++}
++const PERIOD: Duration = Duration::from_millis(250);
++const MAX: usize = 8;
++static EPOCH: AtomicU64 = AtomicU64::new(0);
++static HISTORY: Mutex<VecDeque<Sample>> = Mutex::new(VecDeque::new());
++
++#[derive(PartialEq)]
++struct View {
++    id: WindowIdentity,
++    title: String,
++    area: Rect,
++    screen: Rect,
++    revision: u64,
++}
++struct Sample {
++    view: View,
++    time: Instant,
++    frame: Arc<RgbaImage>,
++}
++
++pub(crate) struct Sampler(Option<u64>);
++impl Drop for Sampler {
++    fn drop(&mut self) {
++        if let Some(epoch) = self.0.take() {
++            let mut history = HISTORY.lock().unwrap();
++            if EPOCH
++                .compare_exchange(epoch, epoch + 1, Ordering::SeqCst, Ordering::SeqCst)
++                .is_ok()
++            {
++                history.clear();
++            }
++        }
++    }
++}
++impl Sampler {
++    pub(crate) fn start(apps: Vec<String>) -> Self {
++        if std::env::var_os("DESKDIVE_MOTION_ENCODER").is_none() {
++            return Self(None);
++        }
++        trace("start");
++        let epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
++        HISTORY.lock().unwrap().clear();
++        let worker = std::thread::Builder::new()
++            .name("meddesk-history".into())
++            .spawn(move || {
++                while EPOCH.load(Ordering::Acquire) == epoch {
++                    let start = Instant::now();
++                    let sample = sample(&apps);
++                    trace(if sample.is_some() { "frame" } else { "gap" });
++                    {
++                        let mut history = HISTORY.lock().unwrap();
++                        if EPOCH.load(Ordering::Acquire) != epoch {
++                            break;
++                        }
++                        if let Some(s) = sample {
++                            if history.back().is_some_and(|p| {
++                                p.view != s.view || s.time.duration_since(p.time) > PERIOD * 2
++                            }) {
++                                history.clear();
++                            }
++                            while history.len() >= MAX {
++                                history.pop_front();
++                            }
++                            history.push_back(s);
++                        } else {
++                            history.clear();
++                        }
++                    }
++                    std::thread::sleep(
++                        PERIOD
++                            .saturating_sub(start.elapsed())
++                            .max(Duration::from_millis(20)),
++                    );
++                }
++            });
++        Self(worker.ok().map(|_| epoch))
++    }
++}
++
++fn overlaps(a: Rect, b: Rect) -> bool {
++    a.x < b.x.saturating_add_unsigned(b.width)
++        && b.x < a.x.saturating_add_unsigned(a.width)
++        && a.y < b.y.saturating_add_unsigned(b.height)
++        && b.y < a.y.saturating_add_unsigned(a.height)
++}
++
++// Only the unobscured foreground client area on a single physical monitor.
++// No other application, notification or title bar belongs in the history.
++fn view(apps: &[String]) -> Option<View> {
++    let (monitors, revision) = enumerate_topology().ok()?;
++    if monitors.len() != 1 {
++        return None;
++    }
++    let screen = monitors[0].bounds;
++    let (hwnd, id) = foreground_identity()?;
++    trace("foreground");
++    if id.process_id? == std::process::id() || id.lifetime.is_none() {
++        return None;
++    }
++    if focus::app_coverage(screen, apps) != AppCoverage::Covered {
++        return None;
++    }
++    (Coverage {
++        bounds: screen,
++        revision,
++        wgc_display: 0,
++    })
++    .check()
++    .ok()?;
++    let mut r = RECT::default();
++    trace("eligible");
++    let mut pt = windows_sys::Win32::Foundation::POINT::default();
++    unsafe {
++        if GetClientRect(hwnd, &mut r) == 0
++            || windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt) == 0
++        {
++            return None;
++        }
++    }
++    let x = pt.x.max(screen.x);
++    let y = pt.y.max(screen.y);
++    let width =
++        pt.x.checked_add(r.right)?
++            .min(screen.x.checked_add_unsigned(screen.width)?)
++            .checked_sub(x)?;
++    let height =
++        pt.y.checked_add(r.bottom)?
++            .min(screen.y.checked_add_unsigned(screen.height)?)
++            .checked_sub(y)?;
++    if width < 240 || height < 160 {
++        return None;
++    }
++    // Exclude the capture indicator and edge helper windows from both the
++    // actual BitBlt and the overlap test. Never waive a window by class here.
++    let area = Rect {
++        x: x + 4,
++        y: y + 4,
++        width: width as u32 - 8,
++        height: height as u32 - 8,
++    };
++    let mut top = unsafe { GetTopWindow(null_mut()) };
++    for _ in 0..512 {
++        if top == hwnd {
++            return Some(View {
++                id,
++                title: focus::window_title(hwnd),
++                area,
++                screen,
++                revision,
++            });
++        }
++        if top.is_null() {
++            return None;
++        }
++        if unsafe { IsWindowVisible(top) != 0 && IsIconic(top) == 0 }
++            && window_class(top).as_deref() != Some("DeskDive.Layer")
++            && overlaps(focus::outer_bounds(top)?, area)
++        {
++            trace("occluded");
++            return None;
++        }
++        top = unsafe { GetWindow(top, GW_HWNDNEXT) };
++    }
++    None
++}
++
++fn sample(apps: &[String]) -> Option<Sample> {
++    let _pixels = PhysicalPixels::enter().ok()?;
++    let _guard = reserve_clean_capture().ok()?;
++    let v = view(apps)?;
++    let time = Instant::now();
++    let frame = Dib::capture(v.area).ok()?;
++    if view(apps)? != v {
++        return None;
++    }
++    let scale = 480.0 / v.area.width.max(v.area.height) as f64;
++    let dim = |n: u32| ((n as f64 * scale) as u32 & !1).max(2);
++    let small = image::imageops::resize(
++        &frame,
++        dim(v.area.width),
++        dim(v.area.height),
++        image::imageops::FilterType::Nearest,
++    );
++    Some(Sample {
++        view: v,
++        time,
++        frame: Arc::new(small),
++    })
++}
++
++fn motion(a: &RgbaImage, b: &RgbaImage) -> bool {
++    let threshold = (a.width() * a.height() / 200) as usize;
++    a.pixels()
++        .zip(b.pixels())
++        .filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 28))
++        .take(threshold + 1)
++        .count()
++        > threshold
++}
++
++pub(crate) fn for_location(text: &str) -> bool {
++    let lower = text.to_lowercase();
++    [
++        "鼠标",
++        "指出",
++        "指向",
++        "指到",
++        "指一下",
++        "指示",
++        "指给",
++        "标出",
++        "点出",
++        "定位",
++        "圈出",
++        "画圈",
++        "标一下",
++        "点一下",
++        "标记",
++        "标注",
++        "点击",
++        "移动到",
++        "拖",
++        "哪里",
++        "位置",
++        "坐标",
++        "当前帧",
++        "单帧",
++        "截图",
++        "不要视频",
++        "point",
++        "click",
++        "move to",
++        "locate",
++        "highlight",
++        "where",
++        "cursor",
++        "screenshot",
++    ]
++    .iter()
++    .any(|s| lower.contains(s))
++}
++
++pub(crate) fn clip(o: &Observation) -> Option<Vec<Arc<RgbaImage>>> {
++    trace("request");
++    let win = o.active_window.as_ref()?;
++    let t = o.captured_at.into_std();
++    let history = HISTORY.lock().ok()?;
++    trace(&format!("history {}", history.len()));
++    let last = history.iter().rfind(|s| s.time <= t)?;
++    if t.duration_since(last.time) > PERIOD * 2
++        || last.view.screen != o.bounds
++        || last.view.id.id != win.id
++        || last.view.title != win.title
++    {
++        return None;
++    }
++    let frames: Vec<_> = history
++        .iter()
++        .filter(|s| s.time <= t && t.duration_since(s.time) <= PERIOD * 8)
++        .map(|s| s.frame.clone())
++        .collect();
++    drop(history);
++    trace(&format!("aligned {}", frames.len()));
++    if frames.len() < 4 {
++        return None;
++    }
++    let changes: Vec<_> = frames.windows(2).map(|p| motion(&p[0], &p[1])).collect();
++    if changes.iter().filter(|v| **v).count() < 3 || !changes.iter().rev().take(2).any(|v| *v) {
++        return None;
++    }
++    trace("changing");
++    Some(frames)
++}
++
++pub(crate) fn encode(frames: Vec<Arc<RgbaImage>>) -> Option<String> {
++    let path = std::env::var_os("DESKDIVE_MOTION_ENCODER")?;
++    let (w, h) = frames.first()?.dimensions();
++    let mut child = Command::new(path)
++        .creation_flags(0x08000000)
++        .args([
++            "-nostdin",
++            "-loglevel",
++            "error",
++            "-f",
++            "rawvideo",
++            "-pixel_format",
++            "rgba",
++            "-video_size",
++            &format!("{w}x{h}"),
++            "-framerate",
++            "4",
++            "-i",
++            "pipe:0",
++            "-an",
++            "-threads",
++            "2",
++            "-c:v",
++            "libx264",
++            "-preset",
++            "veryfast",
++            "-pix_fmt",
++            "yuv420p",
++            "-movflags",
++            "frag_keyframe+empty_moov+default_base_moof",
++            "-f",
++            "mp4",
++            "pipe:1",
++        ])
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .spawn()
++        .ok()?;
++    let mut input = child.stdin.take()?;
++    let mut output = child.stdout.take()?;
++    let write =
++        std::thread::spawn(move || frames.iter().try_for_each(|f| input.write_all(f.as_raw())));
++    let read = std::thread::spawn(move || {
++        let mut bytes = Vec::new();
++        std::io::Read::read_to_end(&mut output, &mut bytes).map(|_| bytes)
++    });
++    let start = Instant::now();
++    loop {
++        match child.try_wait() {
++            Ok(Some(status)) if status.success() => break,
++            Ok(None) if start.elapsed() < Duration::from_secs(2) => {
++                std::thread::sleep(Duration::from_millis(10))
++            }
++            _ => {
++                let _ = child.kill();
++                let _ = child.wait();
++                return None;
++            }
++        }
++    }
++    write.join().ok()?.ok()?;
++    let bytes = read.join().ok()?.ok()?;
++    trace(&format!("mp4 {}", bytes.len()));
++    (!bytes.is_empty()).then(|| STANDARD.encode(bytes))
++}
++
++pub(crate) fn still_current(before: &Observation, after: &Observation, point: NormPoint) -> bool {
++    if before.bounds != after.bounds
++        || before.frame.dimensions() != after.frame.dimensions()
++        || before.monitors != after.monitors
++        || before.active_window != after.active_window
++    {
++        return false;
++    }
++    let (w, h) = before.frame.dimensions();
++    if w < 32 || h < 32 {
++        return false;
++    }
++    let cx = (point.x * w as f64) as u32;
++    let cy = (point.y * h as f64) as u32;
++    let mut changed = 0;
++    for y in (6..h - 6).step_by(3) {
++        for x in (6..w - 6).step_by(3) {
++            let a = before.frame.get_pixel(x, y);
++            let b = after.frame.get_pixel(x, y);
++            if (0..3).any(|i| a[i].abs_diff(b[i]) > 32) {
++                if x.abs_diff(cx) < 48 && y.abs_diff(cy) < 48 {
++                    return false;
++                }
++                changed += 1;
++                if changed > w * h / 900 {
++                    return false;
++                }
++            }
++        }
++    }
++    true
++}
+--- /dev/null
++++ b/src/desktop/win32/stream.rs
+@@ -0,0 +1,223 @@
++//! Keep COM objects on one owner thread. The two-slot GPU pool may run between
++//! questions, but no idle sample can cross a new HUD-hide barrier.
++use super::*;
++use std::sync::mpsc::{self, Sender};
++use std::time::{Duration, Instant};
++
++type Reply = Result<RgbaImage, DesktopError>;
++type Job = (Rect, Sender<Reply>);
++
++#[derive(Default)]
++pub(super) struct Stream(Mutex<Option<Sender<Job>>>);
++
++fn trace(tag: &str) {
++    if std::env::var_os("DESKDIVE_CAPTURE_TRACE").is_some() {
++        eprintln!("capture {tag}");
++    }
++}
++
++impl Stream {
++    pub(super) fn stop(&self) {
++        self.0.lock().unwrap().take();
++    }
++
++    pub(super) fn frame(
++        &self,
++        bounds: Rect,
++        owner: &Arc<capture::Captures>,
++        read: &capture::Read<'_>,
++    ) -> Reply {
++        let (tx, rx) = mpsc::channel();
++        let mut slot = self.0.lock().unwrap();
++        if read.retired() {
++            return Err(DesktopError::Cancelled);
++        }
++        if !slot
++            .as_ref()
++            .is_some_and(|s| s.send((bounds, tx.clone())).is_ok())
++        {
++            let (send, jobs) = mpsc::channel::<Job>();
++            let captures = owner.clone();
++            std::thread::Builder::new()
++                .name("desk-wgc".into())
++                .spawn(move || {
++                    let lifetime = captures.begin();
++                    let mut stream: Option<Session> = None;
++                    let mut last = Instant::now();
++                    while !lifetime.retired() {
++                        match jobs.recv_timeout(Duration::from_millis(67)) {
++                            Ok((area, reply)) => {
++                                let result = acquire(area, &lifetime, &mut stream);
++                                if result.is_err() {
++                                    trace("reset");
++                                    stream = None;
++                                }
++                                last = Instant::now();
++                                let _ = reply.send(result);
++                            }
++                            Err(mpsc::RecvTimeoutError::Timeout) => {
++                                if last.elapsed() >= Duration::from_secs(20) {
++                                    if stream.take().is_some() {
++                                        trace("idle-close");
++                                    }
++                                } else if stream.as_ref().is_some_and(|s| s.wgc.drain().is_err()) {
++                                    stream = None;
++                                }
++                            }
++                            Err(_) => break,
++                        }
++                    }
++                    trace("retired");
++                })
++                .map_err(backend)?;
++            send.send((bounds, tx.clone()))
++                .map_err(|_| DesktopError::Cancelled)?;
++            *slot = Some(send);
++        }
++        drop(slot);
++        drop(tx);
++        // Keep HUD hidden until the worker releases its capture reservation.
++        rx.recv().unwrap_or(Err(DesktopError::Cancelled))
++    }
++}
++
++struct Session {
++    bounds: Rect,
++    revision: u64,
++    wgc: wgc::Wgc,
++    verified: Option<RgbaImage>,
++}
++
++fn unavailable(err: wgc::Error) -> DesktopError {
++    match err {
++        wgc::Error::Retired => DesktopError::Cancelled,
++        wgc::Error::NoFrame => {
++            trace("timeout");
++            DesktopError::Unavailable(err.to_string())
++        }
++        _ => DesktopError::Unavailable(err.to_string()),
++    }
++}
++
++fn acquire(bounds: Rect, read: &capture::Read<'_>, state: &mut Option<Session>) -> Reply {
++    let _pixels = PhysicalPixels::enter().map_err(backend)?;
++    let _guard = reserve_clean_capture().map_err(|e| DesktopError::Unavailable(e.to_string()))?;
++    if read.retired() {
++        return Err(DesktopError::Cancelled);
++    }
++    let (monitors, revision) = enumerate_topology()?;
++    if state
++        .as_ref()
++        .is_some_and(|s| s.bounds != bounds || s.revision != revision)
++    {
++        *state = None;
++    }
++    let size = (bounds.width, bounds.height);
++    let mut coverage = Coverage {
++        bounds,
++        revision,
++        wgc_display: 0,
++    };
++    if state.is_none() {
++        let Some(wgc) = wgc::prepare(bounds).map_err(unavailable)? else {
++            coverage.check()?;
++            let frame = Dib::capture(bounds).map_err(backend)?;
++            coverage.check()?;
++            return Ok(frame);
++        };
++        *state = Some(Session {
++            bounds,
++            revision,
++            wgc,
++            verified: None,
++        });
++    }
++    coverage.wgc_display = monitors
++        .iter()
++        .position(|m| m.bounds == bounds)
++        .and_then(|index| 1usize.checked_shl(index as u32))
++        .ok_or_else(|| DesktopError::Unavailable("WGC display changed".into()))?;
++    coverage.check()?;
++    let session = state.as_mut().unwrap();
++    let first = session.verified.is_none();
++    let wait = Duration::from_millis(if first { 1000 } else { 45 });
++    let result = session.wgc.observe_next(size, Some(read), first, wait);
++    let frame = match result {
++        Ok(frame) => {
++            trace(if first { "opened" } else { "fresh" });
++            frame
++        }
++        Err(wgc::Error::NoFrame) if !read.retired() => {
++            // A static desktop may have no timestamped update. Confirm every
++            // pixel against a new guarded read. Never trust the cache alone.
++            coverage.check()?;
++            let mut current = Dib::capture(bounds).map_err(backend)?;
++            if session
++                .verified
++                .as_ref()
++                .is_some_and(|old| verify_current(old, &mut current))
++            {
++                trace("verified-static");
++                current
++            } else {
++                trace("reopen");
++                let replacement = wgc::prepare(bounds)
++                    .map_err(unavailable)?
++                    .ok_or_else(|| DesktopError::Unavailable("WGC unavailable".into()))?;
++                session.wgc = replacement;
++                session
++                    .wgc
++                    .observe_next(size, Some(read), true, Duration::from_secs(1))
++                    .map_err(unavailable)?
++            }
++        }
++        Err(err) => return Err(unavailable(err)),
++    };
++    if read.retired() {
++        return Err(DesktopError::Cancelled);
++    }
++    if enumerate_topology()?.1 != revision {
++        return Err(DesktopError::Unavailable("Display topology changed".into()));
++    }
++    coverage.check()?;
++    session.verified = Some(frame.clone());
++    Ok(frame)
++}
++
++// GDI can include the OS capture indicator while WGC omits it. Compare all
++// interior bytes, never infer an unchanged screen from a count of differences.
++// A differing rim is masked, never returned from the previous observation.
++fn verify_current(old: &RgbaImage, current: &mut RgbaImage) -> bool {
++    if old == current {
++        return true;
++    }
++    let (w, h) = current.dimensions();
++    const EDGE: u32 = 3;
++    if old.dimensions() != (w, h) || w <= 2 * EDGE || h <= 2 * EDGE {
++        return false;
++    }
++    let stride = w as usize * 4;
++    let inset = EDGE as usize * 4;
++    for y in EDGE..h - EDGE {
++        let row = y as usize * stride;
++        let inside = row + inset..row + stride - inset;
++        if old.as_raw()[inside.clone()] != current.as_raw()[inside] {
++            return false;
++        }
++    }
++    for (y, row) in current.as_mut().chunks_exact_mut(stride).enumerate() {
++        let darken = |bytes: &mut [u8]| {
++            for pixel in bytes.chunks_exact_mut(4) {
++                pixel.copy_from_slice(&[0, 0, 0, 255]);
++            }
++        };
++        if y < EDGE as usize || y >= (h - EDGE) as usize {
++            darken(row);
++        } else {
++            darken(&mut row[..inset]);
++            darken(&mut row[stride - inset..]);
++        }
++    }
++    trace("masked-rim");
++    true
++}
+--- a/src/desktop/win32/wgc.rs
++++ b/src/desktop/win32/wgc.rs
+@@ -40,6 +40,8 @@
+     Protected,
+     #[error("Native capture retired")]
+     Retired,
++    #[error("WGC delivered no fresh frame in time")]
++    NoFrame,
+ }
+ 
+ impl Error {
+@@ -653,7 +655,7 @@
+             return Err(Error::Retired);
+         }
+         if Instant::now() >= self.deadline {
+-            return Err(Error::Invalid("WGC delivered no fresh frame in time"));
++            return Err(Error::NoFrame);
+         }
+         Ok(())
+     }
+@@ -745,13 +747,34 @@
+         output: (u32, u32),
+         read: Option<&capture::Read<'_>>,
+     ) -> Result<RgbaImage> {
++        self.observe_next(output, read, true, Duration::from_secs(1))
++    }
++
++    pub(super) fn drain(&self) -> Result<()> {
++        for _ in 0..2 {
++            if self.next(None)?.is_none() {
++                break;
++            }
++        }
++        Ok(())
++    }
++
++    pub(super) fn observe_next(
++        &mut self,
++        output: (u32, u32),
++        read: Option<&capture::Read<'_>>,
++        start: bool,
++        timeout: Duration,
++    ) -> Result<RgbaImage> {
+         let wait = Wait {
+-            deadline: Instant::now() + Duration::from_secs(1),
++            deadline: Instant::now() + timeout,
+             read,
+         };
+         wait.check()?;
+         let minimum = barrier()?;
+-        self.start()?;
++        if start {
++            self.start()?;
++        }
+         let source = loop {
+             wait.check()?;
+             if let Some(source) = self.next(Some(minimum))? {
+--- a/src/models/brain/transport.rs
++++ b/src/models/brain/transport.rs
+@@ -287,6 +287,11 @@
+ 
+     pub fn websocket(&self) -> bool {
+         matches!(self.base.scheme(), "ws" | "wss")
++    }
++
++    #[cfg(windows)]
++    pub(in crate::models) fn meddesk_tunnel(&self) -> bool {
++        self.base.as_str().trim_end_matches('/') == "http://127.0.0.1:18001/v1"
+     }
+ 
+     fn url(&self, path: &str) -> String {

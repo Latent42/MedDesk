@@ -1,0 +1,11 @@
+version = 1
+[routing]
+brain = "medgemma"
+
+[providers]
+
+[providers.medgemma]
+kind = "openai-compat"
+endpoint = "http://127.0.0.1:18000/v1"
+model = "medgemma-2"
+api_key_env = "MEDGEMMA_API_KEY"

@@ -1,0 +1,23 @@
+version = 1
+[routing]
+brain = "medgemma"
+
+[providers]
+
+[providers.medgemma]
+kind = "openai-compat"
+endpoint = "http://127.0.0.1:18001/v1"
+model = "medgemma-2"
+api_key_env = "MEDGEMMA_API_KEY"
+
+[ui]
+locale = "zh-cn"
+voice_transcript = true
+
+[control]
+interrupt_on_external_input = true
+execution_mode = "standard"
+
+[memory]
+enabled = true
+profile = "medgemma-skydive"
