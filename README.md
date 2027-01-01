@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/INSTALL.md">安装部署</a> · <a href="native/HUD.md">HUD 与语音</a> · <a href="eval/README.md">模型评测</a>
+  <a href="docs/INSTALL.md">安装部署</a> · <a href="native/HUD.md">HUD 与语音</a>
 </p>
 
 MedDesk 把 DeskDive 原生 HUD 与远端 MedGemma 2 连接起来。打开一张图片或播放视频，在屏幕顶部输入问题，也可以用 SenseVoice 语音提问，听取 CosyVoice 播报。
@@ -67,7 +67,7 @@ Copy-Item server.example.txt server.local.txt
 
 MedDesk 是 Latent42 维护的独立研究项目。桌面交互建立在 [DeskDive 0.5.1](https://github.com/lymvista/DeskDive/tree/v0.5.1) 上。感谢 DeskDive 贡献者提供原生浮条、屏幕采集与操作控制。我们扩展了浮条问答和拖动、Windows 画面采集、视频分流、语音切换及指针复核。
 
-感谢 Google 的 [MedGemma 2](https://huggingface.co/google/medgemma-2-26B-A4B-it)、[llama.cpp](https://github.com/ggml-org/llama.cpp)、[FFmpeg](https://ffmpeg.org/)、[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 和阿里巴巴 FunAudioLLM 团队的 [SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall) 与 [CosyVoice](https://github.com/QwenAudio/CosyVoice)。感谢[眼底数据集的贡献者](eval/DATA_USE.md)。
+感谢 Google 的 [MedGemma 2](https://huggingface.co/google/medgemma-2-26B-A4B-it)、[llama.cpp](https://github.com/ggml-org/llama.cpp)、[FFmpeg](https://ffmpeg.org/)、[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 和阿里巴巴 FunAudioLLM 团队的 [SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall) 与 [CosyVoice](https://github.com/QwenAudio/CosyVoice)。
 
 本项目与同名医疗服务、上游项目及模型提供方均无官方隶属或背书关系。请勿将输出用于自动医疗决策或代替专业判断。
 
@@ -79,7 +79,6 @@ MedDesk 是 Latent42 维护的独立研究项目。桌面交互建立在 [DeskDi
 
 - [静止与切图测试](native/capture_check.py) 在本地全屏显示色块，检查读取、刷新及空闲恢复。
 - [动态分流测试](native/motion_check.py) 使用合成画面验证原生 HUD 与服务器的问答流程。
-- [视频推理评测](eval/video_probe.py) 对比 MP4 与编号多帧输入的顺序识别、延迟和显存。
 
 <details>
 <summary>早期客户端、中文面板与调试命令</summary>

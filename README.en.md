@@ -47,12 +47,11 @@ The motion buffer keeps up to eight foreground-window samples in memory, four pe
 
 MedDesk is an independent research project maintained by Latent42. We thank the [DeskDive 0.5.1 contributors](https://github.com/lymvista/DeskDive/tree/v0.5.1) for the native HUD, capture and desktop controls. MedDesk extends the HUD, Windows capture, motion routing, speech switching and pointer checks.
 
-Thanks to Google for [MedGemma 2](https://huggingface.co/google/medgemma-2-26B-A4B-it), the [llama.cpp](https://github.com/ggml-org/llama.cpp), [FFmpeg](https://ffmpeg.org/) and [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) communities, Alibaba's FunAudioLLM team for [SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall) and [CosyVoice](https://github.com/QwenAudio/CosyVoice), and the [dataset contributors](eval/DATA_USE.md).
+Thanks to Google for [MedGemma 2](https://huggingface.co/google/medgemma-2-26B-A4B-it), the [llama.cpp](https://github.com/ggml-org/llama.cpp), [FFmpeg](https://ffmpeg.org/) and [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) communities, Alibaba's FunAudioLLM team for [SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall) and [CosyVoice](https://github.com/QwenAudio/CosyVoice).
 
 No affiliation with or endorsement by similarly named healthcare services, upstream projects or model providers is implied. Do not automate medical decisions or substitute model output for professional judgment.
 
-## Evidence and attribution
+## Documentation and attribution
 
 - [HUD behavior](native/HUD.md).
-- [Evaluation methods](eval/README.md), [aggregate metrics](eval/summary.csv) and [ROC plot](eval/roc.png). The glaucoma evaluation uses fundus photos. It does not evaluate macular OCT pointing.
 - Original MedDesk code defaults to [MIT](LICENSE). The [speech adapter](native/voice/service.py) uses [Apache-2.0](LICENSES/Apache-2.0.txt). See the [third-party notices](THIRD_PARTY.md) and [source review](docs/PROVENANCE.md). No weights, patient images, application binaries or hosted inference access are supplied.

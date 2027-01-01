@@ -6,7 +6,7 @@
 .env
 logs/
 __pycache__/
-/eval/data/
+/eval/
 /native/direct.pid
 /native/voice.pid
 /desktop/DeskDive-HUD/
@@ -26,8 +26,6 @@ __pycache__/
 /.publish/
 /.video-lab/
 /.build/
-/eval/*.csv
-!/eval/summary.csv
 /native/tools.json
 *.pem
 *.pfx

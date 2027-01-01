@@ -18,5 +18,5 @@ The interruptible speech worker in native/voice/service.py adapts this work.
 MedDesk added cancellation, error handling and local service integration.
 That file is distributed under Apache-2.0 (LICENSES/Apache-2.0.txt).
 
-See THIRD_PARTY.md and eval/DATA_USE.md for external components and sources.
+See THIRD_PARTY.md for external components and sources.
 This project grants no third-party trademark, model or dataset rights.

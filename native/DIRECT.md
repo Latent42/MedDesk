@@ -1,6 +1,6 @@
 # DeskDive 直连模式
 
-日常双击项目根目录的 image-bar.vbs，直接在顶部的原生 HUD 输入。启用 native/hud.enabled 后，双击 deskdive.cmd 也进入同一模式。停止后再次双击 image-bar.vbs 会尝试恢复空闲会话。双击 deskdive-stop.cmd 停止项目后台和独立隧道。详见 [HUD 副本和定位评测](HUD.md)。
+日常双击项目根目录的 image-bar.vbs，直接在顶部的原生 HUD 输入。启用 native/hud.enabled 后，双击 deskdive.cmd 也进入同一模式。停止后再次双击 image-bar.vbs 会尝试恢复空闲会话。双击 deskdive-stop.cmd 停止项目后台和独立隧道。详见 [HUD 使用说明](HUD.md)。
 
 PowerShell 命令（项目根目录）
 

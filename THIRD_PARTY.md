@@ -27,7 +27,6 @@ The interruptible worker in [service.py](native/voice/service.py) adapts the [Co
 | [FFmpeg](https://ffmpeg.org/legal.html) | Separate encoder and decoding tools. Check the actual build and linked codecs before distributing binaries. |
 | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and [SenseVoice](https://github.com/FunAudioLLM/SenseVoice) | External runtime and speech recognition weights. |
 | [CosyVoice](https://github.com/FunAudioLLM/CosyVoice), [300M-SFT model](https://huggingface.co/FunAudioLLM/CosyVoice-300M-SFT), [Matcha-TTS](https://github.com/shivammehta25/Matcha-TTS), [Whisper](https://github.com/openai/whisper) | Speech synthesis, model configuration, dependencies and tokenizer. |
-| Evaluation | [Provenance and limitations](eval/README.md) and [data manifest](eval/sources.json). Check the original providers’ terms before obtaining or using each dataset. Only aggregate results and a ROC plot accompany the evaluation scripts. |
 
 ### Model acknowledgments · 模型致谢
 
@@ -37,7 +36,7 @@ The interruptible worker in [service.py](native/voice/service.py) adapts the [Co
 
 模型使用者应单独核对所选版本、量化文件和视觉投影器的来源及许可。向他人提供模型功能时，请先核对 HAI-DEF 的下游使用约束、协议交付、修改声明及医疗监管要求。非托管形式分发模型时还需核对专用 Notice 文件要求。仓库本身的 MIT 许可不涵盖这些权利。
 
-See [dataset acknowledgments and terms](eval/DATA_USE.md) and [source provenance](docs/PROVENANCE.md) for the scope of the review.
+See [source provenance](docs/PROVENANCE.md) for the scope of the review.
 
 The project does not grant rights to third-party names or imply endorsement. Review license obligations again before packaging dependencies into an installer.
 

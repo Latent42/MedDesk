@@ -79,37 +79,6 @@ def trial(path,offset,prompt,stimulus=None):
         raise RuntimeError('No completed observation')
     return results[0]
 
-def oct_trials(folder,cysts=False,compound=False):
-    import numpy as np
-    # Predefined cases, filenames and right-hand masks stay outside the window.
-    cases=['1/16.png','2/19.png','3/18.png','5/10.png','6/25.png']
-    for i,case in enumerate(cases):
-        with Image.open(folder/case) as src:
-            assert src.size==(1024,512)
-            img=src.crop((0,0,512,512)).convert('RGB')
-            mask=np.asarray(src.convert('RGB'))[:,512:]
-        color=[0,0,255] if cysts else [255,0,0]
-        ys,xs=np.where((mask==color).all(axis=2))
-        assert len(xs)>0
-        target='视网膜内囊腔中心' if cysts else '黄斑裂孔中心'
-        prompt='指出病灶位置并分析该疾病' if compound else f'请用鼠标指出这张 OCT 上的{target}，不要点击。'
-        report=trial(Path(case),[96,1064,580,1064,96][i],prompt,img)
-        left,top,w,h=report['rect']
-        px,py=report['after']
-        x,y=int((px-left+.5)*512//w),int((py-top+.5)*512//h)
-        moved=tuple(report['before'])!=(px,py)
-        if compound:
-            # An unspecified lesion does not imply a particular mask class.
-            report.update(case=case,position=[x,y],moved=moved,
-                          mask_rgb=mask[y,x].tolist() if 0<=x<512 and 0<=y<512 else None)
-            print(json.dumps(report),flush=True)
-            continue
-        report.update(case=case,position=[x,y],moved=moved,
-                      hit=bool(moved and ((xs==x)&(ys==y)).any()),
-                      distance_px=round(float(np.hypot(xs-x,ys-y).min()),1) if moved else None,
-                      center_baseline=bool(((xs==256)&(ys==256)).any()))
-        print(json.dumps(report),flush=True)
-
 def sequence():
     """Switch images, then switch targets on the same image without a session reset."""
     from PIL import ImageDraw,ImageFont
@@ -157,9 +126,6 @@ def controls():
 if __name__=='__main__':
     if sys.argv[1:]==['--sequence']:
         sequence()
-        sys.exit()
-    if len(sys.argv)==3 and sys.argv[1] in ('--oct','--cysts','--compound'):
-        oct_trials(Path(sys.argv[2]),sys.argv[1]=='--cysts',sys.argv[1]=='--compound')
         sys.exit()
     if sys.argv[1:]==['--controls']:
         controls()
