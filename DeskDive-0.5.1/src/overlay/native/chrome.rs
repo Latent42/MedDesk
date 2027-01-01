@@ -16,9 +16,62 @@ struct Drag {
     start: (i32, i32),
     grab: (i32, i32),
     host: Rect,
+    bounds: Rect,
     scale: f32,
+    toggle_on_click: bool,
     // Set on the first threshold crossing, even if the pointer later returns.
     position: Option<(i32, i32)>,
+}
+
+// Relative to the selected work area, in logical pixels. A temporary clamp
+// during text expansion must never replace the last user-selected location.
+struct FreePlacement {
+    path: std::path::PathBuf,
+    offset: Option<(u32, u32)>,
+}
+
+impl FreePlacement {
+    // Keep subpixel logical coordinates so 125% and 150% DPI do not move
+    // the window by one physical pixel when the mouse button goes up.
+    const UNITS: f32 = 1024.;
+
+    fn load(path: std::path::PathBuf) -> Self {
+        let offset = std::fs::read_to_string(&path).ok().and_then(|s| {
+            let (x, y) = s.trim().split_once(' ')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        });
+        Self { path, offset }
+    }
+
+    fn origin(&self, layout: &PillLayout) -> Option<(i32, i32)> {
+        let (x, y) = self.offset?;
+        let px = |v: u32| (v as f32 * layout.scale / Self::UNITS).round() as u32;
+        Some((
+            layout.host.x.saturating_add_unsigned(px(x)),
+            layout.host.y.saturating_add_unsigned(px(y)),
+        ))
+    }
+
+    fn commit(&mut self, drag: &Drag, (x, y): (i32, i32)) {
+        let h = drag.host;
+        let dip = |v: i32, start: i32, room: u32| {
+            let pixels = v.saturating_sub(start).max(0).cast_unsigned().min(room);
+            (pixels as f32 * Self::UNITS / drag.scale).round() as u32
+        };
+        let x = dip(x, h.x, h.width.saturating_sub(drag.bounds.width));
+        let y = dip(y, h.y, h.height.saturating_sub(drag.bounds.height));
+        self.offset = Some((x, y));
+        // Save only on release. Avoid following existing links when writing.
+        let temp = self.path.with_extension(format!("{}.tmp", std::process::id()));
+        if let Ok(mut file) = std::fs::File::create_new(&temp) {
+            use std::io::Write;
+            let written = writeln!(file, "{x} {y}").is_ok();
+            drop(file);
+            if !written || std::fs::rename(&temp, &self.path).is_err() {
+                let _ = std::fs::remove_file(temp);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -40,9 +93,22 @@ pub(in crate::overlay) struct Chrome {
     available: Vec<SkinId>,
     drag: Option<Drag>,
     pill_docked: bool,
+    free: Option<FreePlacement>,
 }
 
 impl Chrome {
+    pub(super) fn enable_free_placement(&mut self, path: std::path::PathBuf) {
+        self.free = Some(FreePlacement::load(path));
+    }
+
+    pub(super) fn offset(&self) -> Option<(u32, u32)> {
+        self.free.as_ref()?.offset
+    }
+
+    pub(super) fn editor_grip(&self, state: &PillState, presentation: &HudPresentation) -> bool {
+        self.free.is_some() && *state == PillState::Editing && *presentation == HudPresentation::None
+    }
+
     pub(super) fn start_loader(
         &mut self,
         tx: std::sync::Weak<mpsc::Sender<Request>>,
@@ -230,7 +296,7 @@ impl Chrome {
             layout.place_pill(
                 options.top_offset,
                 self.pill_docked.then_some(options.anchor),
-                self.drag_position(),
+                self.drag_position().or_else(|| self.free.as_ref()?.origin(layout)),
             );
         }
     }
@@ -289,7 +355,9 @@ impl Chrome {
         self.compact = compact;
         self.visible = visible;
         if !Self::allows_panel(state, presentation) {
-            self.cancel_drag();
+            if !self.editor_grip(state, presentation) {
+                self.cancel_drag();
+            }
             self.close();
         }
         if !self.visible {
@@ -332,7 +400,11 @@ impl Chrome {
         local: (i32, i32),
         press: Option<(i32, i32)>,
         skin: &SkinId,
+        editing: bool,
     ) {
+        if editing && (press.is_none() || !layout.orb.contains(local.0, local.1)) {
+            return;
+        }
         let inside = if self.compact {
             self.visible && layout.orb.contains(local.0, local.1)
         } else {
@@ -347,6 +419,8 @@ impl Chrome {
                 start,
                 grab: local,
                 host: layout.host,
+                bounds: layout.bounds,
+                toggle_on_click: !editing,
                 scale: layout.scale,
                 position: None,
             });
@@ -373,9 +447,15 @@ impl Chrome {
         if !matches!(input, UiInput::Release(..)) {
             return None;
         }
-        self.drag = None;
+        let drag = self.drag.take()?;
         if !moved {
-            self.toggle(&options.skin);
+            if drag.toggle_on_click {
+                self.toggle(&options.skin);
+            }
+            return None;
+        }
+        if !self.compact && let Some(free) = &mut self.free {
+            free.commit(&drag, drag.position?);
             return None;
         }
         self.pill_docked |= !self.compact;

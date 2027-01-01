@@ -35,6 +35,8 @@ Copy-Item server.example.txt server.local.txt
 4. With the speech service installed, [voice-bar.vbs](voice-bar.vbs) asks for consent. Headset mode allows interruption. Speaker mode suppresses ordinary recognition during playback. Set the microphone in Windows first. The supplied speech profile is configured for Chinese.
 5. Resume a paused session from the HUD. Open the text launcher to leave voice mode. Use [deskdive-stop.cmd](deskdive-stop.cmd) to stop the project session and tunnels.
 
+Drag the waveform or status label to position the HUD within the current display. When editing, drag the six-dot grip. Text and voice modes share the last position.
+
 ## What goes to the server
 
 The motion buffer keeps up to eight foreground-window samples in memory, four per second. Sustained changes can trigger an MP4 on a question. Still scenes, pointing requests, multiple displays and missing encoders use a current JPEG. Keep other windows clear of sensitive content even during video use. The model does not analyze a continuous background feed.

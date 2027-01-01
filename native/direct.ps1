@@ -50,6 +50,7 @@ if (!(Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $hudExe)) {
     # A fresh source build includes the native CLI and the HUD in one binary.
     $exe=$hudExe
 }
+$env:DESKDIVE_FREE_HUD='1'
 $useHud=(Test-Path -LiteralPath $hudExe) -and (Test-Path -LiteralPath "$PSScriptRoot\hud.enabled")
 if ($Mode -in @('Point','PointTest','Bar','Voice','PlaybackTest') -and !$env:DESKDIVE_CAPTURE_STREAM) {
     $env:DESKDIVE_CAPTURE_STREAM='1'

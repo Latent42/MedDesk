@@ -151,6 +151,17 @@
                      self.speak_final(&t.answer);
                  }
              }
+--- a/src/overlay/fake.rs
++++ b/src/overlay/fake.rs
+@@ -322,7 +322,7 @@
+             chrome.close();
+             self.emit(event);
+         } else if allowed {
+-            chrome.body_press(&layout, local, global.then_some((x, y)), &options.skin);
++            chrome.body_press(&layout, local, global.then_some((x, y)), &options.skin, false);
+         }
+     }
+
 --- a/src/overlay/foreground.rs
 +++ b/src/overlay/foreground.rs
 @@ -66,6 +66,10 @@
@@ -166,7 +177,7 @@
          for g in text.graphemes(true) {
 @@ -117,6 +121,15 @@
  }
- 
+
  impl Foreground {
 +    pub(crate) fn local(select: mpsc::Sender<PromptTarget>, reply: AssistantReply) -> Self {
 +        Self {
@@ -244,7 +255,7 @@
 @@ -594,10 +605,79 @@
          );
      }
- 
+
 +    pub(super) fn scroll_text(&mut self, rows: i32) -> bool {
 +        let old = self.text_scroll;
 +        let step = render::line_height(self.scale) as i32;
@@ -320,7 +331,7 @@
 +            .or_else(|| self.answer.as_ref().map(|(row, _)| row.y as u32))
 +            .unwrap_or(self.bounds.height)
      }
- 
+
      pub(super) fn update_recording(&mut self, recording: &RecordingStatus) {
 @@ -867,6 +947,10 @@
              }
@@ -379,12 +390,25 @@
 +            assert_eq!(l.text_scroll, 0);
 +        }
 +    }
- 
+
      #[test]
      fn unknown_focus_review_names_the_application_in_the_localized_warning() {
 --- a/src/overlay/native.rs
 +++ b/src/overlay/native.rs
-@@ -1612,6 +1612,13 @@
+@@ -410,6 +410,12 @@
+                         }
+                     }
+                 }));
++                if cfg!(windows)
++                    && std::env::var_os("DESKDIVE_FREE_HUD").as_deref() == Some(std::ffi::OsStr::new("1"))
++                    && let Ok(exe) = std::env::current_exe()
++                {
++                    hud.chrome.enable_free_placement(exe.with_file_name("hud.position"));
++                }
+                 hud.chrome
+                     .start_loader(weak, hud.options.skin.clone(), waker.clone());
+                 if ready
+@@ -1612,6 +1618,13 @@
          );
          if self.live && !self.chrome.compact {
              layout.reserve_review(&self.context, &mut self.renderer.fonts);
@@ -398,7 +422,7 @@
          }
          if self.canvas_presentation == self.context.presentation
              && let Some(previous) = self.layout.as_ref().and_then(|l| l.card.as_ref())
-@@ -1841,38 +1848,6 @@
+@@ -1841,38 +1854,6 @@
              self.expanding_since = None;
          }
          if repaint && !compact {
@@ -437,7 +461,7 @@
              let mut draft;
              let text = match state {
                  PillState::Editing => {
-@@ -1892,6 +1867,42 @@
+@@ -1892,6 +1873,42 @@
                  }
                  _ => "",
              };
@@ -480,7 +504,7 @@
              self.pill = Some(self.renderer.pill_content(
                  state,
                  layout,
-@@ -1946,7 +1957,7 @@
+@@ -1946,7 +1963,7 @@
              let pill_input = self
                  .chrome
                  .input(layout)
@@ -489,7 +513,7 @@
                  .map(|rect| InputShape {
                      rect,
                      radius_px: if compact { 0 } else { layout.radius() },
-@@ -2143,6 +2154,14 @@
+@@ -2143,6 +2160,14 @@
          if !active || predates || point != local || !current {
              return Ok(());
          }
@@ -504,7 +528,29 @@
          // Click and RootClick carry a down only, never a trusted activation.
          if matches!(event, Some(OverlayEvent::ConfirmClicked(_))) {
              return Ok(());
-@@ -2213,6 +2232,11 @@
+@@ -2150,10 +2175,11 @@
+         if let Some(event) = event {
+             self.emit(event)?;
+         } else if source == InputSource::Physical
+-            && Chrome::allows_panel(state, &self.context.presentation)
++            && (Chrome::allows_panel(state, &self.context.presentation)
++                || self.chrome.editor_grip(state, &self.context.presentation))
+         {
+             self.chrome
+-                .body_press(layout, point, press, &self.options.skin);
++                .body_press(layout, point, press, &self.options.skin, *state == PillState::Editing);
+         }
+         Ok(())
+     }
+@@ -2190,6 +2216,7 @@
+             && self.displayed == Some(self.layout.as_ref().unwrap().interactive(&state));
+         let panel_gen = self.chrome.panel_gen;
+         let drag_position = self.chrome.drag_position();
++        let saved_offset = self.chrome.offset();
+         let hovered = self.chrome.motion.hovered;
+         let mut committed_candidate = false;
+         let mut inputs = inputs.into_iter().peekable();
+@@ -2213,6 +2240,11 @@
                  }
                  (input, _) => (input, None),
              };
@@ -516,7 +562,16 @@
              match input {
                  UiInput::Redraw => {
                      // A scale change invalidates pointer coordinates, not the
-@@ -2382,7 +2406,9 @@
+@@ -2341,7 +2373,7 @@
+                             }
+                             None if active => {
+                                 self.chrome
+-                                    .body_press(layout, (x, y), press, &self.options.skin)
++                                    .body_press(layout, (x, y), press, &self.options.skin, false)
+                             }
+                             _ => continue,
+                         }
+@@ -2382,7 +2414,9 @@
                  UiInput::PanelDrag(x, y, end) => repaint |= self.chrome.panel_drag(x, y, end),
                  UiInput::CardScroll(rows) if rows != 0 => {
                      let layout = self.layout.as_mut().unwrap();
@@ -527,12 +582,265 @@
                          .is_some()
                          && let Some(card) = &mut layout.card
                      {
+@@ -2400,7 +2434,8 @@
+                     repaint = true;
+                 }
+                 UiInput::Motion(x, y) | UiInput::Release(x, y)
+-                    if Chrome::allows_panel(&state, &self.context.presentation) =>
++                    if Chrome::allows_panel(&state, &self.context.presentation)
++                        || self.chrome.editor_grip(&state, &self.context.presentation) =>
+                 {
+                     self.chrome
+                         .hover(self.layout.as_ref().unwrap(), Some((x, y)));
+@@ -2457,6 +2492,7 @@
+         repaint |= self.last_panel_gen != Some(self.chrome.panel_gen);
+         repaint |= hovered != self.chrome.motion.hovered;
+         repaint |= !self.chrome.compact && drag_position != self.chrome.drag_position();
++        repaint |= saved_offset != self.chrome.offset();
+         // A redraw can displace another Stop after this batch has drained.
+         for prior in &mut self.prior_stops {
+             prior.drained = true;
+--- a/src/overlay/native/chrome.rs
++++ b/src/overlay/native/chrome.rs
+@@ -16,9 +16,62 @@
+     start: (i32, i32),
+     grab: (i32, i32),
+     host: Rect,
++    bounds: Rect,
+     scale: f32,
++    toggle_on_click: bool,
+     // Set on the first threshold crossing, even if the pointer later returns.
+     position: Option<(i32, i32)>,
++}
++
++// Relative to the selected work area, in logical pixels. A temporary clamp
++// during text expansion must never replace the last user-selected location.
++struct FreePlacement {
++    path: std::path::PathBuf,
++    offset: Option<(u32, u32)>,
++}
++
++impl FreePlacement {
++    // Keep subpixel logical coordinates so 125% and 150% DPI do not move
++    // the window by one physical pixel when the mouse button goes up.
++    const UNITS: f32 = 1024.;
++
++    fn load(path: std::path::PathBuf) -> Self {
++        let offset = std::fs::read_to_string(&path).ok().and_then(|s| {
++            let (x, y) = s.trim().split_once(' ')?;
++            Some((x.parse().ok()?, y.parse().ok()?))
++        });
++        Self { path, offset }
++    }
++
++    fn origin(&self, layout: &PillLayout) -> Option<(i32, i32)> {
++        let (x, y) = self.offset?;
++        let px = |v: u32| (v as f32 * layout.scale / Self::UNITS).round() as u32;
++        Some((
++            layout.host.x.saturating_add_unsigned(px(x)),
++            layout.host.y.saturating_add_unsigned(px(y)),
++        ))
++    }
++
++    fn commit(&mut self, drag: &Drag, (x, y): (i32, i32)) {
++        let h = drag.host;
++        let dip = |v: i32, start: i32, room: u32| {
++            let pixels = v.saturating_sub(start).max(0).cast_unsigned().min(room);
++            (pixels as f32 * Self::UNITS / drag.scale).round() as u32
++        };
++        let x = dip(x, h.x, h.width.saturating_sub(drag.bounds.width));
++        let y = dip(y, h.y, h.height.saturating_sub(drag.bounds.height));
++        self.offset = Some((x, y));
++        // Save only on release. Avoid following existing links when writing.
++        let temp = self.path.with_extension(format!("{}.tmp", std::process::id()));
++        if let Ok(mut file) = std::fs::File::create_new(&temp) {
++            use std::io::Write;
++            let written = writeln!(file, "{x} {y}").is_ok();
++            drop(file);
++            if !written || std::fs::rename(&temp, &self.path).is_err() {
++                let _ = std::fs::remove_file(temp);
++            }
++        }
++    }
+ }
+
+ #[derive(Default)]
+@@ -40,9 +93,22 @@
+     available: Vec<SkinId>,
+     drag: Option<Drag>,
+     pill_docked: bool,
++    free: Option<FreePlacement>,
+ }
+
+ impl Chrome {
++    pub(super) fn enable_free_placement(&mut self, path: std::path::PathBuf) {
++        self.free = Some(FreePlacement::load(path));
++    }
++
++    pub(super) fn offset(&self) -> Option<(u32, u32)> {
++        self.free.as_ref()?.offset
++    }
++
++    pub(super) fn editor_grip(&self, state: &PillState, presentation: &HudPresentation) -> bool {
++        self.free.is_some() && *state == PillState::Editing && *presentation == HudPresentation::None
++    }
++
+     pub(super) fn start_loader(
+         &mut self,
+         tx: std::sync::Weak<mpsc::Sender<Request>>,
+@@ -230,7 +296,7 @@
+             layout.place_pill(
+                 options.top_offset,
+                 self.pill_docked.then_some(options.anchor),
+-                self.drag_position(),
++                self.drag_position().or_else(|| self.free.as_ref()?.origin(layout)),
+             );
+         }
+     }
+@@ -289,7 +355,9 @@
+         self.compact = compact;
+         self.visible = visible;
+         if !Self::allows_panel(state, presentation) {
+-            self.cancel_drag();
++            if !self.editor_grip(state, presentation) {
++                self.cancel_drag();
++            }
+             self.close();
+         }
+         if !self.visible {
+@@ -332,7 +400,11 @@
+         local: (i32, i32),
+         press: Option<(i32, i32)>,
+         skin: &SkinId,
++        editing: bool,
+     ) {
++        if editing && (press.is_none() || !layout.orb.contains(local.0, local.1)) {
++            return;
++        }
+         let inside = if self.compact {
+             self.visible && layout.orb.contains(local.0, local.1)
+         } else {
+@@ -347,6 +419,8 @@
+                 start,
+                 grab: local,
+                 host: layout.host,
++                bounds: layout.bounds,
++                toggle_on_click: !editing,
+                 scale: layout.scale,
+                 position: None,
+             });
+@@ -373,9 +447,15 @@
+         if !matches!(input, UiInput::Release(..)) {
+             return None;
+         }
+-        self.drag = None;
++        let drag = self.drag.take()?;
+         if !moved {
+-            self.toggle(&options.skin);
++            if drag.toggle_on_click {
++                self.toggle(&options.skin);
++            }
++            return None;
++        }
++        if !self.compact && let Some(free) = &mut self.free {
++            free.commit(&drag, drag.position?);
+             return None;
+         }
+         self.pill_docked |= !self.compact;
 --- a/src/overlay/native/tests.rs
 +++ b/src/overlay/native/tests.rs
-@@ -2797,6 +2797,36 @@
+@@ -1997,6 +1997,87 @@
+ }
+
+ #[test]
++fn free_hud_release_edit_cancel_and_reopen() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("hud.position");
++    let mut hud = live_on(1400, 96);
++    hud.chrome.enable_free_placement(path.clone());
++    show(&mut hud, PillState::Ready);
++    let drag = |hud: &mut Hud<TestSurfaces>, x, y, release| {
++        let b = hud.windows.pill_bounds.unwrap();
++        hud.windows.inputs = vec![
++            UiInput::Click(21, 22, InputSource::Physical, Instant::now()),
++            UiInput::Press(b.x + 21, b.y + 22),
++            UiInput::Motion(x + 21, y + 22),
++            if release { UiInput::Release(x + 21, y + 22) } else { UiInput::CancelDrag },
++        ];
++        hud.poll().unwrap();
++        hud.windows.pill_bounds.unwrap()
++    };
++    let b = drag(&mut hud, 327, 219, true);
++    assert_eq!((b.x, b.y), (327, 219));
++    assert!(!hud.chrome.open);
++    let b = drag(&mut hud, 50, 30, false);
++    assert_eq!((b.x, b.y), (327, 219));
++    show(&mut hud, PillState::Editing);
++    let b = drag(&mut hud, 401, 242, true);
++    assert_eq!((b.x, b.y), (401, 242));
++    assert!(!hud.chrome.open);
++    let mut fresh = live_on(1400, 96);
++    fresh.chrome.enable_free_placement(path);
++    show(&mut fresh, PillState::Listening);
++    let b = fresh.windows.pill_bounds.unwrap();
++    assert_eq!((b.x, b.y), (401, 242));
++    let b = drag(&mut fresh, 2000, 900, true);
++    assert_eq!(b.x + b.width as i32, 1400);
++    assert_eq!(b.y + b.height as i32, 600);
++    show(&mut fresh, PillState::Editing);
++    let e = fresh.windows.pill_bounds.unwrap();
++    assert!(e.x >= 0 && e.x + e.width as i32 <= 1400);
++    show(&mut fresh, PillState::Listening);
++    assert_eq!(fresh.windows.pill_bounds.unwrap(), b);
++    for dpi in [120, 144, 192] {
++        let mut scaled = live_on(1600, dpi);
++        scaled.chrome.enable_free_placement(dir.path().join(format!("hud-{dpi}.position")));
++        show(&mut scaled, PillState::Ready);
++        let b = drag(&mut scaled, 351, 223, true);
++        assert_eq!((b.x, b.y), (351, 223));
++    }
++}
++
++#[test]
++fn free_hud_render_states() {
++    let mut renderer = Renderer::new();
++    for (name, state) in [
++        ("ready", PillState::Ready), ("voice", PillState::Listening),
++        ("edit", PillState::Editing), ("busy", PillState::Running),
++        ("paused", PillState::Paused), ("stop", PillState::Terminated),
++        ("answer", PillState::Ready)
++    ] {
++        let host = Rect { x: 0, y: 0, width: 1600, height: 900 };
++        let options = HudOptions {
++            scale: Some(1.5), locale: crate::i18n::Locale::ZhCn, ..Default::default()
++        };
++        let mut l = PillLayout::with_options(&scene(state.clone()), host, options);
++        let question = "请指出最大的囊样暗区，并说明位置。";
++        if state == PillState::Editing {
++            l.fit_editor(question, &mut renderer.fonts);
++        }
++        if name == "answer" {
++            let reply = crate::overlay::foreground::AssistantReply::from_text(
++                "较大的暗区位于画面中央偏右。\n请结合原始影像复核。").unwrap();
++            l.reserve_answer(&reply, &mut renderer.fonts);
++        }
++        let p = renderer.pill_content(&state, &l, question, None, None, None).unwrap();
++        assert_eq!(p.width(), l.bounds.width);
++        if let Some(dir) = std::env::var_os("MEDDESK_TEST_PREVIEWS") {
++            image::save_buffer(std::path::PathBuf::from(dir).join(format!("{name}.png")),
++                p.data(), p.width(), p.height(), image::ColorType::Rgba8).unwrap();
++        }
++    }
++}
++
++#[test]
+ fn pill_tracks_the_pointer_and_snaps_to_six_usable_area_anchors() {
+     use HudAnchor::*;
+     let mut hud = live_on(1600, 96);
+@@ -2797,6 +2878,36 @@
      );
  }
- 
+
 +#[tokio::test(start_paused = true)]
 +async fn stopped_pill_needs_a_fresh_physical_resume_press() {
 +    let mut hud = live_on(960, 96);
@@ -568,7 +876,16 @@
      let mut hud = live_on(960, 96);
 --- a/src/overlay/render.rs
 +++ b/src/overlay/render.rs
-@@ -366,12 +366,24 @@
+@@ -21,6 +21,8 @@
+ const RIM: Color = Color::rgb(116, 116, 119);
+ const COAL: Color = Color::rgb(20, 21, 24);
+ const AMBER: Color = Color::rgb(255, 211, 148);
++const SKY: Color = Color::rgb(137, 213, 255);
++const CORAL: Color = Color::rgb(255, 126, 130);
+
+ // Font discovery scans the whole system. Share that immutable inventory
+ // between offscreen previews and the owner, keeping shaping caches local.
+@@ -366,12 +368,24 @@
      color: Color,
      buffer: &mut Buffer,
  ) {
@@ -593,7 +910,7 @@
          for py in y..y + h as i32 {
              for px in x..x + w as i32 {
                  let (dx, dy) = (b.x + px, b.y + py);
-@@ -431,6 +443,7 @@
+@@ -431,6 +445,7 @@
          text: &str,
          placeholder: &str,
          scale: f32,
@@ -601,7 +918,7 @@
      ) {
          let style = (14. * scale, Weight::NORMAL, Align::Left);
          if text.is_empty() {
-@@ -441,9 +454,22 @@
+@@ -441,9 +456,22 @@
              CANDIDATE.set(Some(self.composition(pixels, field, text, ranges, scale)));
              return;
          }
@@ -627,16 +944,114 @@
          if let Some(cursor) =
              tiny_skia::Rect::from_xywh(caret as f32, y - 9. * scale, 1.5 * scale, 18. * scale)
          {
-@@ -1127,7 +1153,7 @@
+@@ -990,12 +1018,31 @@
+         let c = I18nCatalog::new(layout.locale);
+         let mut p = raster(layout.bounds)?;
+         let radius = layout.radius();
+-        face(
+-            &mut p,
+-            radius,
+-            s,
+-            if layout.card.is_some() { 250 } else { 240 },
+-        );
++        if layout.card.is_some() {
++            face(&mut p, radius, s, 250);
++        } else {
++            // A solid contrast floor keeps text readable over bright scans.
++            let bounds = Rect { x: 0, y: 0, ..layout.bounds };
++            let edge = px(1.).max(1);
++            if let Some(shell) = rounded(bounds, radius as f32) {
++                let rim = if *state == PillState::Editing { SKY } else { Color::rgb(91, 98, 115) };
++                fill(&mut p, &shell, rim);
++            }
++            if let Some(path) = rounded(inset(bounds, edge, edge), radius.saturating_sub(edge) as f32) {
++                let mut brush = Paint::default();
++                brush.shader = tiny_skia::LinearGradient::new(
++                    tiny_skia::Point::from_xy(0., 0.),
++                    tiny_skia::Point::from_xy(0., bounds.height as f32),
++                    vec![
++                        tiny_skia::GradientStop::new(0., tiny_skia::Color::from_rgba8(36, 40, 50, 249)),
++                        tiny_skia::GradientStop::new(1., tiny_skia::Color::from_rgba8(16, 18, 25, 249)),
++                    ],
++                    tiny_skia::SpreadMode::Pad,
++                    Transform::identity(),
++                ).unwrap();
++                p.fill_path(&path, &brush, FillRule::Winding, Transform::identity(), None);
++            }
++        }
+         if let Some(card) = &layout.card {
+             let b = Rect {
+                 x: 0,
+@@ -1126,9 +1173,17 @@
+             };
              if let Some(r) = layout.editor {
                  if *state == PillState::Editing {
-                     pencil(&mut p, x, y);
+-                    pencil(&mut p, x, y);
 -                    self.editor(&mut p, r, editor, c.text(PlaceholderInput), s);
++                    for dx in [-2.5, 2.5] {
++                        for dy in [-5., 0., 5.] {
++                            let dot = PathBuilder::from_circle(x + dx*s, y + dy*s, 1.35*s).unwrap();
++                            fill(&mut p, &dot, SKY);
++                        }
++                    }
 +                    self.editor(&mut p, r, editor, c.text(PlaceholderInput), s, layout.text_scroll);
                  } else {
++                    if let Some(path) = rounded(inset(r, px(1.), px(1.)), 16. * s) {
++                        fill(&mut p, &path, Color::rgb(55, 62, 77));
++                    }
                      pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
                  }
-@@ -1264,6 +1290,7 @@
+             }
+@@ -1153,13 +1208,8 @@
+                     StatusMicMuted
+                 }
+                 PillState::Listening => {
+-                    for dx in [-5., 0., 5.] {
+-                        let h = if dx == 0. { 6. } else { 3. };
+-                        let color = if dx == 0. && voice.is_some() {
+-                            ACCENT
+-                        } else {
+-                            INK
+-                        };
++                    for (dx, h) in [(-8., 2.), (-4., 5.), (0., 8.), (4., 4.), (8., 2.)] {
++                        let color = if voice.is_some() { Color::rgb(104, 239, 204) } else { SKY };
+                         segment(
+                             &mut p,
+                             (x + dx * s, y - h * s),
+@@ -1193,17 +1243,10 @@
+                     StatusPausedShort
+                 }
+                 PillState::Running => {
+-                    fill(
+-                        &mut p,
+-                        &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
+-                        ACCENT,
+-                    );
+-                    stroke(
+-                        &mut p,
+-                        &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
+-                        INK,
+-                        2. * s,
+-                    );
++                    for (dx, dot) in [(-6., SKY), (0., INK), (6., SKY)] {
++                        let path = PathBuilder::from_circle(x + dx * s, y, 1.9 * s).unwrap();
++                        fill(&mut p, &path, dot);
++                    }
+                     match phase {
+                         Some(HudPhase::Thinking) => PhaseThinking,
+                         Some(HudPhase::Locating) => PhaseLocating,
+@@ -1222,7 +1265,9 @@
+                         fill(&mut p, &path, MUTED);
+                         StatusStopped
+                     } else {
+-                        stroke(&mut p, &path, INK, 1.8 * s);
++                        for (dx, h) in [(-8., 1.), (-4., 3.), (0., 6.), (4., 3.), (8., 1.)] {
++                            segment(&mut p, (x+dx*s, y-h*s), (x+dx*s, y+h*s), SKY, 2.3);
++                        }
+                         StatusReady
+                     }
+                 }
+@@ -1264,6 +1309,7 @@
              } else if matches!(state, PillState::Ready | PillState::Listening)
                  && !layout.muted
                  && layout.notice.is_none()
@@ -644,22 +1059,25 @@
                  && let Some(view) = foreground
              {
                  let target = c.text(foreground::target_key(view.target));
-@@ -1306,6 +1333,10 @@
+@@ -1306,6 +1352,14 @@
                  );
              }
          }
 +        if let Some((area, reply)) = &layout.answer {
++            let y = area.y as f32 - 5. * s;
++            if let Some(line) = line_path((area.x as f32, y), ((area.x as u32 + area.width) as f32, y)) {
++                stroke(&mut p, &line, Color::rgb(64, 70, 84), s);
++            }
 +            let mut buffer = wrap_text(&mut self.fonts, reply.text(), Some(area.width), s, Weight::NORMAL);
 +            draw_scrolled((&mut self.fonts, &mut self.cache), &mut p, *area, INK, &mut buffer, layout.text_scroll);
 +        }
          if let Some((area, text)) = &layout.review {
              let mut buffer =
                  wrap_text(&mut self.fonts, text, Some(area.width), s, Weight::SEMIBOLD);
-@@ -1343,6 +1374,30 @@
-             {
+@@ -1344,7 +1398,34 @@
                  return Err(OverlayError::sharing_unavailable());
              }
-+        }
+         }
 +        if *state == PillState::Terminated && let Some(b) = layout.resume {
 +            let cx = b.x as f32 + 13. * s;
 +            let cy = b.y as f32 + b.height as f32 / 2.;
@@ -683,10 +1101,33 @@
 +                (14. * s, Weight::SEMIBOLD, Align::Left),
 +                false,
 +            );
-         }
++        }
          if let Some(b) = layout.stop {
++            if layout.card.is_none() && let Some(path) = rounded(b, 16. * s) {
++                fill(&mut p, &path, Color::rgb(62, 39, 49));
++            }
              let square = Rect {
-@@ -1659,7 +1714,7 @@
+                 x: b.x + px(8.) as i32,
+                 y: b.y + (b.height.saturating_sub(px(10.)) / 2) as i32,
+@@ -1352,7 +1433,7 @@
+                 height: px(10.),
+             };
+             if let Some(path) = rounded(square, 2. * s) {
+-                fill(&mut p, &path, ACCENT);
++                fill(&mut p, &path, if layout.card.is_some() { ACCENT } else { CORAL });
+             }
+             let label = Rect {
+                 x: b.x + px(26.) as i32,
+@@ -1363,7 +1444,7 @@
+                 &mut p,
+                 label,
+                 c.text(BtnStop),
+-                Color::rgb(255, 182, 156),
++                Color::rgb(255, 187, 190),
+                 (14. * s, Weight::SEMIBOLD, Align::Left),
+                 false,
+             );
+@@ -1659,7 +1740,7 @@
                      marked: mark.clone(),
                      selected,
                  }));
@@ -695,6 +1136,15 @@
                  assert!(EDITOR_RANGES.take().is_none());
                  let anchor = CANDIDATE.take().unwrap();
                  (image, anchor)
+@@ -1746,7 +1827,7 @@
+                 };
+                 let short = paint("last");
+                 let mic = short.pixel(21, 22).unwrap();
+-                assert_eq!([mic.red(), mic.green(), mic.blue()], [217, 78, 40]);
++                assert_eq!([mic.red(), mic.green(), mic.blue()], [104, 239, 204]);
+                 let text = layout.status;
+                 let right = (text.x as u32) + text.width;
+                 let has_ink = |x| (3..41).any(|y| short.pixel(x, y).unwrap().red() > 140);
 --- a/src/overlay/win32.rs
 +++ b/src/overlay/win32.rs
 @@ -149,6 +149,11 @@

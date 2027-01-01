@@ -21,6 +21,8 @@ const DARK: Color = Color::rgba(20, 21, 24, 250);
 const RIM: Color = Color::rgb(116, 116, 119);
 const COAL: Color = Color::rgb(20, 21, 24);
 const AMBER: Color = Color::rgb(255, 211, 148);
+const SKY: Color = Color::rgb(137, 213, 255);
+const CORAL: Color = Color::rgb(255, 126, 130);
 
 // Font discovery scans the whole system. Share that immutable inventory
 // between offscreen previews and the owner, keeping shaping caches local.
@@ -1016,12 +1018,31 @@ impl Renderer {
         let c = I18nCatalog::new(layout.locale);
         let mut p = raster(layout.bounds)?;
         let radius = layout.radius();
-        face(
-            &mut p,
-            radius,
-            s,
-            if layout.card.is_some() { 250 } else { 240 },
-        );
+        if layout.card.is_some() {
+            face(&mut p, radius, s, 250);
+        } else {
+            // A solid contrast floor keeps text readable over bright scans.
+            let bounds = Rect { x: 0, y: 0, ..layout.bounds };
+            let edge = px(1.).max(1);
+            if let Some(shell) = rounded(bounds, radius as f32) {
+                let rim = if *state == PillState::Editing { SKY } else { Color::rgb(91, 98, 115) };
+                fill(&mut p, &shell, rim);
+            }
+            if let Some(path) = rounded(inset(bounds, edge, edge), radius.saturating_sub(edge) as f32) {
+                let mut brush = Paint::default();
+                brush.shader = tiny_skia::LinearGradient::new(
+                    tiny_skia::Point::from_xy(0., 0.),
+                    tiny_skia::Point::from_xy(0., bounds.height as f32),
+                    vec![
+                        tiny_skia::GradientStop::new(0., tiny_skia::Color::from_rgba8(36, 40, 50, 249)),
+                        tiny_skia::GradientStop::new(1., tiny_skia::Color::from_rgba8(16, 18, 25, 249)),
+                    ],
+                    tiny_skia::SpreadMode::Pad,
+                    Transform::identity(),
+                ).unwrap();
+                p.fill_path(&path, &brush, FillRule::Winding, Transform::identity(), None);
+            }
+        }
         if let Some(card) = &layout.card {
             let b = Rect {
                 x: 0,
@@ -1152,9 +1173,17 @@ impl Renderer {
             };
             if let Some(r) = layout.editor {
                 if *state == PillState::Editing {
-                    pencil(&mut p, x, y);
+                    for dx in [-2.5, 2.5] {
+                        for dy in [-5., 0., 5.] {
+                            let dot = PathBuilder::from_circle(x + dx*s, y + dy*s, 1.35*s).unwrap();
+                            fill(&mut p, &dot, SKY);
+                        }
+                    }
                     self.editor(&mut p, r, editor, c.text(PlaceholderInput), s, layout.text_scroll);
                 } else {
+                    if let Some(path) = rounded(inset(r, px(1.), px(1.)), 16. * s) {
+                        fill(&mut p, &path, Color::rgb(55, 62, 77));
+                    }
                     pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
                 }
             }
@@ -1179,13 +1208,8 @@ impl Renderer {
                     StatusMicMuted
                 }
                 PillState::Listening => {
-                    for dx in [-5., 0., 5.] {
-                        let h = if dx == 0. { 6. } else { 3. };
-                        let color = if dx == 0. && voice.is_some() {
-                            ACCENT
-                        } else {
-                            INK
-                        };
+                    for (dx, h) in [(-8., 2.), (-4., 5.), (0., 8.), (4., 4.), (8., 2.)] {
+                        let color = if voice.is_some() { Color::rgb(104, 239, 204) } else { SKY };
                         segment(
                             &mut p,
                             (x + dx * s, y - h * s),
@@ -1219,17 +1243,10 @@ impl Renderer {
                     StatusPausedShort
                 }
                 PillState::Running => {
-                    fill(
-                        &mut p,
-                        &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
-                        ACCENT,
-                    );
-                    stroke(
-                        &mut p,
-                        &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
-                        INK,
-                        2. * s,
-                    );
+                    for (dx, dot) in [(-6., SKY), (0., INK), (6., SKY)] {
+                        let path = PathBuilder::from_circle(x + dx * s, y, 1.9 * s).unwrap();
+                        fill(&mut p, &path, dot);
+                    }
                     match phase {
                         Some(HudPhase::Thinking) => PhaseThinking,
                         Some(HudPhase::Locating) => PhaseLocating,
@@ -1248,7 +1265,9 @@ impl Renderer {
                         fill(&mut p, &path, MUTED);
                         StatusStopped
                     } else {
-                        stroke(&mut p, &path, INK, 1.8 * s);
+                        for (dx, h) in [(-8., 1.), (-4., 3.), (0., 6.), (4., 3.), (8., 1.)] {
+                            segment(&mut p, (x+dx*s, y-h*s), (x+dx*s, y+h*s), SKY, 2.3);
+                        }
                         StatusReady
                     }
                 }
@@ -1334,6 +1353,10 @@ impl Renderer {
             }
         }
         if let Some((area, reply)) = &layout.answer {
+            let y = area.y as f32 - 5. * s;
+            if let Some(line) = line_path((area.x as f32, y), ((area.x as u32 + area.width) as f32, y)) {
+                stroke(&mut p, &line, Color::rgb(64, 70, 84), s);
+            }
             let mut buffer = wrap_text(&mut self.fonts, reply.text(), Some(area.width), s, Weight::NORMAL);
             draw_scrolled((&mut self.fonts, &mut self.cache), &mut p, *area, INK, &mut buffer, layout.text_scroll);
         }
@@ -1400,6 +1423,9 @@ impl Renderer {
             );
         }
         if let Some(b) = layout.stop {
+            if layout.card.is_none() && let Some(path) = rounded(b, 16. * s) {
+                fill(&mut p, &path, Color::rgb(62, 39, 49));
+            }
             let square = Rect {
                 x: b.x + px(8.) as i32,
                 y: b.y + (b.height.saturating_sub(px(10.)) / 2) as i32,
@@ -1407,7 +1433,7 @@ impl Renderer {
                 height: px(10.),
             };
             if let Some(path) = rounded(square, 2. * s) {
-                fill(&mut p, &path, ACCENT);
+                fill(&mut p, &path, if layout.card.is_some() { ACCENT } else { CORAL });
             }
             let label = Rect {
                 x: b.x + px(26.) as i32,
@@ -1418,7 +1444,7 @@ impl Renderer {
                 &mut p,
                 label,
                 c.text(BtnStop),
-                Color::rgb(255, 182, 156),
+                Color::rgb(255, 187, 190),
                 (14. * s, Weight::SEMIBOLD, Align::Left),
                 false,
             );
@@ -1801,7 +1827,7 @@ mod tests {
                 };
                 let short = paint("last");
                 let mic = short.pixel(21, 22).unwrap();
-                assert_eq!([mic.red(), mic.green(), mic.blue()], [217, 78, 40]);
+                assert_eq!([mic.red(), mic.green(), mic.blue()], [104, 239, 204]);
                 let text = layout.status;
                 let right = (text.x as u32) + text.width;
                 let has_ink = |x| (3..41).any(|y| short.pixel(x, y).unwrap().red() > 140);

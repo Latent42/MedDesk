@@ -410,6 +410,12 @@ impl NativeOverlay {
                         }
                     }
                 }));
+                if cfg!(windows)
+                    && std::env::var_os("DESKDIVE_FREE_HUD").as_deref() == Some(std::ffi::OsStr::new("1"))
+                    && let Ok(exe) = std::env::current_exe()
+                {
+                    hud.chrome.enable_free_placement(exe.with_file_name("hud.position"));
+                }
                 hud.chrome
                     .start_loader(weak, hud.options.skin.clone(), waker.clone());
                 if ready
@@ -2169,10 +2175,11 @@ impl<S: Surfaces> Hud<S> {
         if let Some(event) = event {
             self.emit(event)?;
         } else if source == InputSource::Physical
-            && Chrome::allows_panel(state, &self.context.presentation)
+            && (Chrome::allows_panel(state, &self.context.presentation)
+                || self.chrome.editor_grip(state, &self.context.presentation))
         {
             self.chrome
-                .body_press(layout, point, press, &self.options.skin);
+                .body_press(layout, point, press, &self.options.skin, *state == PillState::Editing);
         }
         Ok(())
     }
@@ -2209,6 +2216,7 @@ impl<S: Surfaces> Hud<S> {
             && self.displayed == Some(self.layout.as_ref().unwrap().interactive(&state));
         let panel_gen = self.chrome.panel_gen;
         let drag_position = self.chrome.drag_position();
+        let saved_offset = self.chrome.offset();
         let hovered = self.chrome.motion.hovered;
         let mut committed_candidate = false;
         let mut inputs = inputs.into_iter().peekable();
@@ -2365,7 +2373,7 @@ impl<S: Surfaces> Hud<S> {
                             }
                             None if active => {
                                 self.chrome
-                                    .body_press(layout, (x, y), press, &self.options.skin)
+                                    .body_press(layout, (x, y), press, &self.options.skin, false)
                             }
                             _ => continue,
                         }
@@ -2426,7 +2434,8 @@ impl<S: Surfaces> Hud<S> {
                     repaint = true;
                 }
                 UiInput::Motion(x, y) | UiInput::Release(x, y)
-                    if Chrome::allows_panel(&state, &self.context.presentation) =>
+                    if Chrome::allows_panel(&state, &self.context.presentation)
+                        || self.chrome.editor_grip(&state, &self.context.presentation) =>
                 {
                     self.chrome
                         .hover(self.layout.as_ref().unwrap(), Some((x, y)));
@@ -2483,6 +2492,7 @@ impl<S: Surfaces> Hud<S> {
         repaint |= self.last_panel_gen != Some(self.chrome.panel_gen);
         repaint |= hovered != self.chrome.motion.hovered;
         repaint |= !self.chrome.compact && drag_position != self.chrome.drag_position();
+        repaint |= saved_offset != self.chrome.offset();
         // A redraw can displace another Stop after this batch has drained.
         for prior in &mut self.prior_stops {
             prior.drained = true;

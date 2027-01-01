@@ -59,6 +59,8 @@ Copy-Item server.example.txt server.local.txt
 
 将 `server.local.txt` 改为自己的 `用户名@主机`。先用文字模式测试。耳机模式控制插话策略，收音设备仍取 Windows 默认输入。暂停后点击「继续」，停止后台后用对应的启动器重新启动。
 
+按住左侧波形或状态文字即可拖动浮条，编辑时拖动左侧六点手柄。文字与语音模式共用上次的位置。详见[自由摆放 HUD](native/HUD.md#自由摆放-hud)。
+
 ## 授权与边界
 
 MedDesk 自主贡献使用 [MIT](LICENSE)。保留 DeskDive 0.5.1 的上游声明，详见[第三方声明](THIRD_PARTY.md)。当前仓库不附带模型权重、医学数据集、应用程序或本机连接配置。

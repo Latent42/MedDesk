@@ -1997,6 +1997,87 @@ fn pill_body_waits_for_release_and_latches_the_scaled_drag_threshold() {
 }
 
 #[test]
+fn free_hud_release_edit_cancel_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hud.position");
+    let mut hud = live_on(1400, 96);
+    hud.chrome.enable_free_placement(path.clone());
+    show(&mut hud, PillState::Ready);
+    let drag = |hud: &mut Hud<TestSurfaces>, x, y, release| {
+        let b = hud.windows.pill_bounds.unwrap();
+        hud.windows.inputs = vec![
+            UiInput::Click(21, 22, InputSource::Physical, Instant::now()),
+            UiInput::Press(b.x + 21, b.y + 22),
+            UiInput::Motion(x + 21, y + 22),
+            if release { UiInput::Release(x + 21, y + 22) } else { UiInput::CancelDrag },
+        ];
+        hud.poll().unwrap();
+        hud.windows.pill_bounds.unwrap()
+    };
+    let b = drag(&mut hud, 327, 219, true);
+    assert_eq!((b.x, b.y), (327, 219));
+    assert!(!hud.chrome.open);
+    let b = drag(&mut hud, 50, 30, false);
+    assert_eq!((b.x, b.y), (327, 219));
+    show(&mut hud, PillState::Editing);
+    let b = drag(&mut hud, 401, 242, true);
+    assert_eq!((b.x, b.y), (401, 242));
+    assert!(!hud.chrome.open);
+    let mut fresh = live_on(1400, 96);
+    fresh.chrome.enable_free_placement(path);
+    show(&mut fresh, PillState::Listening);
+    let b = fresh.windows.pill_bounds.unwrap();
+    assert_eq!((b.x, b.y), (401, 242));
+    let b = drag(&mut fresh, 2000, 900, true);
+    assert_eq!(b.x + b.width as i32, 1400);
+    assert_eq!(b.y + b.height as i32, 600);
+    show(&mut fresh, PillState::Editing);
+    let e = fresh.windows.pill_bounds.unwrap();
+    assert!(e.x >= 0 && e.x + e.width as i32 <= 1400);
+    show(&mut fresh, PillState::Listening);
+    assert_eq!(fresh.windows.pill_bounds.unwrap(), b);
+    for dpi in [120, 144, 192] {
+        let mut scaled = live_on(1600, dpi);
+        scaled.chrome.enable_free_placement(dir.path().join(format!("hud-{dpi}.position")));
+        show(&mut scaled, PillState::Ready);
+        let b = drag(&mut scaled, 351, 223, true);
+        assert_eq!((b.x, b.y), (351, 223));
+    }
+}
+
+#[test]
+fn free_hud_render_states() {
+    let mut renderer = Renderer::new();
+    for (name, state) in [
+        ("ready", PillState::Ready), ("voice", PillState::Listening),
+        ("edit", PillState::Editing), ("busy", PillState::Running),
+        ("paused", PillState::Paused), ("stop", PillState::Terminated),
+        ("answer", PillState::Ready)
+    ] {
+        let host = Rect { x: 0, y: 0, width: 1600, height: 900 };
+        let options = HudOptions {
+            scale: Some(1.5), locale: crate::i18n::Locale::ZhCn, ..Default::default()
+        };
+        let mut l = PillLayout::with_options(&scene(state.clone()), host, options);
+        let question = "请指出最大的囊样暗区，并说明位置。";
+        if state == PillState::Editing {
+            l.fit_editor(question, &mut renderer.fonts);
+        }
+        if name == "answer" {
+            let reply = crate::overlay::foreground::AssistantReply::from_text(
+                "较大的暗区位于画面中央偏右。\n请结合原始影像复核。").unwrap();
+            l.reserve_answer(&reply, &mut renderer.fonts);
+        }
+        let p = renderer.pill_content(&state, &l, question, None, None, None).unwrap();
+        assert_eq!(p.width(), l.bounds.width);
+        if let Some(dir) = std::env::var_os("MEDDESK_TEST_PREVIEWS") {
+            image::save_buffer(std::path::PathBuf::from(dir).join(format!("{name}.png")),
+                p.data(), p.width(), p.height(), image::ColorType::Rgba8).unwrap();
+        }
+    }
+}
+
+#[test]
 fn pill_tracks_the_pointer_and_snaps_to_six_usable_area_anchors() {
     use HudAnchor::*;
     let mut hud = live_on(1600, 96);

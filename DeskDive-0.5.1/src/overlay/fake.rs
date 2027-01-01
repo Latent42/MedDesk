@@ -322,7 +322,7 @@ impl FakeOverlay {
             chrome.close();
             self.emit(event);
         } else if allowed {
-            chrome.body_press(&layout, local, global.then_some((x, y)), &options.skin);
+            chrome.body_press(&layout, local, global.then_some((x, y)), &options.skin, false);
         }
     }
 
