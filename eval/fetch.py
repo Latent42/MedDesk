@@ -1,20 +1,32 @@
+"""Offline verification of authorized local shards. See DATA_USE.md."""
+import argparse
+import hashlib
+import json
 from pathlib import Path
-import hashlib,json,requests
-root=Path(__file__).resolve().parent
-(root/'data').mkdir(exist_ok=True)
-base='https://huggingface.co/datasets/MaybeRichard/zju-eye-pretrain/resolve/ef6b1bd2dd67ba2c1b456fc6ff5c6106b60738cb/'
-for m in json.loads((root/'sources.json').read_text()):
-    name=next(n for n in ['drishti','rimone','refuge'] if n in m['rfilename'])
-    dest=root/'data'/(name+'.parquet')
-    if dest.exists():
-        with dest.open('rb') as f:
-            assert hashlib.file_digest(f,'sha256').hexdigest()==m['lfs']['sha256']
-        continue
-    tmp=dest.with_suffix('.part')
-    with requests.get(base+m['rfilename'],stream=True,timeout=120) as r:
-        r.raise_for_status()
-        with tmp.open('wb') as f:
-            for c in r.iter_content(262144):f.write(c)
-    with tmp.open('rb') as f:
-        assert hashlib.file_digest(f,'sha256').hexdigest()==m['lfs']['sha256']
-    tmp.rename(dest)
+
+ROOT = Path(__file__).resolve().parent
+DATASETS = ("drishti", "rimone", "refuge")
+
+
+def verify(directory, selected):
+    manifest = json.loads((ROOT / "sources.json").read_text(encoding="utf-8"))
+    for name in selected:
+        entry, = [m for m in manifest if name in m["rfilename"]]
+        path = directory / (name + ".parquet")
+        if not path.is_file():
+            raise SystemExit(f"Missing {path.name}. Check eval/DATA_USE.md before obtaining data.")
+        with path.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        if digest != entry["lfs"]["sha256"]:
+            raise SystemExit(f"Checksum mismatch for {path.name}")
+        print(f"{path.name} verified")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("datasets", nargs="*", metavar="DATASET",
+                        help="drishti, rimone or refuge (default: all)")
+    args = parser.parse_args()
+    if set(args.datasets).difference(DATASETS):
+        parser.error("Use drishti, rimone or refuge.")
+    verify(ROOT / "data", args.datasets or DATASETS)

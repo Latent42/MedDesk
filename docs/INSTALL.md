@@ -63,6 +63,7 @@ The service expects Python 3.10, a compatible PyTorch build, a user systemd mana
 ```powershell
 ssh $server 'umask 077; mkdir -p ~/medgemma-skydive/voice'
 scp native/voice/service.py native/voice/spoken.py native/voice/requirements-server.txt native/voice/deskdive-voice.service "${server}:medgemma-skydive/voice/"
+scp LICENSE NOTICE LICENSES/Apache-2.0.txt "${server}:medgemma-skydive/voice/"
 ```
 
 在 Linux 端准备运行环境。下例适用于已核对 GPU 驱动兼容性的 CUDA 12.1 环境。其他硬件请选用匹配的 PyTorch 软件包。

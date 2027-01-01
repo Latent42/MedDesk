@@ -1,0 +1,22 @@
+MedDesk
+Copyright (c) 2026 L.Henhessy (Latent42) and MedDesk contributors
+
+Original project code defaults to the MIT license in LICENSE. Individual
+file notices and third-party licenses take precedence for their contents.
+
+DeskDive 0.5.1
+Copyright (c) 2026 DeskDive contributors
+https://github.com/lymvista/DeskDive/tree/v0.5.1
+Used under the MIT option. Retain DeskDive-0.5.1/LICENSE-MIT, NOTICE,
+LICENSE-APACHE and the applicable THIRD_PARTY_LICENSES texts in that directory.
+Upstream context in native/hud.patch remains under its original terms.
+
+CosyVoice
+Copyright (c) 2024 Alibaba Inc (authors: Xiang Lyu)
+https://github.com/QwenAudio/CosyVoice/blob/07e477519b8326c0469f2278ec89bad1de98bb8e/cosyvoice/cli/model.py
+The interruptible speech worker in native/voice/service.py adapts this work.
+MedDesk added cancellation, error handling and local service integration.
+That file is distributed under Apache-2.0 (LICENSES/Apache-2.0.txt).
+
+See THIRD_PARTY.md and eval/DATA_USE.md for external components and sources.
+This project grants no third-party trademark, model or dataset rights.

@@ -1,3 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# CosyVoice model worker: Copyright (c) 2024 Alibaba Inc (authors: Xiang Lyu)
+# MedDesk modifications and integration: Copyright (c) 2026 L.Henhessy
+# and MedDesk contributors.
+#
+# Adapted from cosyvoice/cli/model.py at QwenAudio/CosyVoice revision
+# 07e477519b8326c0469f2278ec89bad1de98bb8e. MedDesk adds interruptible
+# SFT generation, failure handling, speech recognition and socket transport.
+#
+# Licensed under the Apache License, Version 2.0. You may obtain a copy at
+# https://www.apache.org/licenses/LICENSE-2.0 or in ../../LICENSES/Apache-2.0.txt.
+# Distributed on an "AS IS" basis, without warranties or conditions of any kind.
+# See the License for the specific language governing permissions and limitations.
 """DeskDive speech endpoints. Model inference only, no desktop or chat routing."""
 import io
 import json

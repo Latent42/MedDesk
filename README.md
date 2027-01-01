@@ -63,9 +63,17 @@ Copy-Item server.example.txt server.local.txt
 
 浮条就绪时点击铅笔旁的麦克风，确认后选择耳机或外放。变为薄荷绿色后即可说话。再次点击切回文字模式。切换会短暂重启 HUD，保留原位置。
 
+## 项目来源与致谢
+
+MedDesk 是 Latent42 维护的独立研究项目。桌面交互建立在 [DeskDive 0.5.1](https://github.com/lymvista/DeskDive/tree/v0.5.1) 上。感谢 DeskDive 贡献者提供原生浮条、屏幕采集与操作控制。我们扩展了浮条问答和拖动、Windows 画面采集、视频分流、语音切换及指针复核。
+
+感谢 Google 的 [MedGemma 2](https://huggingface.co/google/medgemma-2-26B-A4B-it)、[llama.cpp](https://github.com/ggml-org/llama.cpp)、[FFmpeg](https://ffmpeg.org/)、[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 和阿里巴巴 FunAudioLLM 团队的 [SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall) 与 [CosyVoice](https://github.com/QwenAudio/CosyVoice)。感谢[眼底数据集的贡献者](eval/DATA_USE.md)。
+
+本项目与同名医疗服务、上游项目及模型提供方均无官方隶属或背书关系。请勿将输出用于自动医疗决策或代替专业判断。
+
 ## 授权与边界
 
-MedDesk 自主贡献使用 [MIT](LICENSE)。保留 DeskDive 0.5.1 的上游声明，详见[第三方声明](THIRD_PARTY.md)。当前仓库不附带模型权重、医学数据集、应用程序或本机连接配置。
+除单独标注的文件外，MedDesk 原创代码使用 [MIT](LICENSE)。[语音服务适配](native/voice/service.py) 使用 [Apache-2.0](LICENSES/Apache-2.0.txt)。上游代码和模型各自适用其许可，详见[版权与来源清单](THIRD_PARTY.md)和[发布核对记录](docs/PROVENANCE.md)。仓库不提供模型权重、患者影像、应用程序或托管推理接口。
 
 ## 测试与开发
 

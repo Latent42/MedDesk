@@ -49,3 +49,8 @@ __pycache__/
 *.wav
 *.p12
 *.ppk
+*.parquet
+*.dicom
+*.ckpt
+*.pth
+*.der

@@ -1,5 +1,7 @@
 # MedGemma 2 Q8 青光眼二分类评测
 
+> [数据来源、使用条件与必需引用](DATA_USE.md)。本仓库没有授予医学图像使用权。
+
 ## 范围
 
 本次使用 [公开整理版 zju-eye-pretrain](https://huggingface.co/datasets/MaybeRichard/zju-eye-pretrain/tree/ef6b1bd2dd67ba2c1b456fc6ff5c6106b60738cb) 的彩色眼底照片。文件、版本和 SHA-256 见 sources.json 和 fetch.py。所有指标均以该整理版的图像级标签为准，未与原始病例记录逐例核对。
@@ -26,6 +28,8 @@ REFUGE 采用整理版第一分片中带标签的训练图，未使用隐藏测�
 - 各组阳性比例、设备和视野差别较大，结果分组报告。不能直接外推到临床，不能当作患者的患病概率或诊断。
 
 ## 复现
+
+仅在已取得适用许可且具备相同整理版文件时复现。将获准使用的分片放在本地 `eval/data/` 下，分别命名为 `drishti.parquet`、`rimone.parquet` 和 `refuge.parquet`。原始数据格式不能直接替代这些分片。Python 3.11+ 的 `fetch.py` 仅在本机校验文件，不下载数据。下一步 `bench.ps1` 会通过 SSH 将图像发送到配置的服务器，请先确认符合数据协议。
 
 在项目根目录用 PowerShell 运行。依赖版本见 eval/requirements.txt，远端需已启动项目模型服务，使用已有 SSH 密钥。
 
