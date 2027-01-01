@@ -54,3 +54,4 @@ __pycache__/
 *.ckpt
 *.pth
 *.der
+/docs/VERIFY.md

@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/INSTALL.md">安装部署</a> · <a href="native/HUD.md">HUD 与语音</a> · <a href="eval/README.md">模型评测</a> · <a href="docs/VERIFY.md">发布检查</a>
+  <a href="docs/INSTALL.md">安装部署</a> · <a href="native/HUD.md">HUD 与语音</a> · <a href="eval/README.md">模型评测</a>
 </p>
 
 MedDesk 把 DeskDive 原生 HUD 与远端 MedGemma 2 连接起来。打开一张图片或播放视频，在屏幕顶部输入问题，也可以用 SenseVoice 语音提问，听取 CosyVoice 播报。

@@ -53,6 +53,6 @@ No affiliation with or endorsement by similarly named healthcare services, upstr
 
 ## Evidence and attribution
 
-- [Build and test notes](docs/VERIFY.md) and [HUD behavior](native/HUD.md).
+- [HUD behavior](native/HUD.md).
 - [Evaluation methods](eval/README.md), [aggregate metrics](eval/summary.csv) and [ROC plot](eval/roc.png). The glaucoma evaluation uses fundus photos. It does not evaluate macular OCT pointing.
 - Original MedDesk code defaults to [MIT](LICENSE). The [speech adapter](native/voice/service.py) uses [Apache-2.0](LICENSES/Apache-2.0.txt). See the [third-party notices](THIRD_PARTY.md) and [source review](docs/PROVENANCE.md). No weights, patient images, application binaries or hosted inference access are supplied.

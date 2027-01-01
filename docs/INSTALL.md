@@ -1,6 +1,6 @@
 # MedDesk 安装与部署 · Setup
 
-[中文](../README.md) · [English](../README.en.md) · [验证记录](VERIFY.md)
+[中文](../README.md) · [English](../README.en.md)
 
 最低可用路径是 Windows 文字 HUD 加一台通过 SSH 访问的模型服务器。语音和动态视频分别可选。以下命令假定已经取得有权使用的模型及依赖，先阅读[第三方声明](../THIRD_PARTY.md)。请在空目录中安装，保留已有环境。
 
@@ -106,4 +106,3 @@ Expected names are `SenseVoiceSmall` and `CosyVoice-300M-SFT`. Local port 18002 
 - 单帧自检和动态场景见 [HUD 说明](../native/HUD.md)。桌面测试可能启动实际采集或移动鼠标，请先清空敏感窗口。
 - 语音隧道就绪后，可在安装了 numpy、scipy、requests 的 Windows Python 中运行 `python -X utf8 native/voice/check.py`。测试程序仅用合成语音，生成的 WAV 已排除出 Git。已开启的独立 HUD 仍会监听。
 - Recreate the illustrated GIF with Python, Pillow, Windows Microsoft YaHei fonts and `python tools/render_demo.py`. This script uses only the included synthetic example.
-- See [verification scope](VERIFY.md) for which components were built fresh and which were reused.
