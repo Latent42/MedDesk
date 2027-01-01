@@ -1171,6 +1171,32 @@ impl Renderer {
                     3.,
                 );
             };
+            if let Some((r, voice)) = layout.mic {
+                let x = r.x as f32 + r.width as f32 / 2.;
+                let y = r.y as f32 + r.height as f32 / 2.;
+                let on = voice && !layout.muted && *state == PillState::Listening;
+                let (bg, ink) = if on {
+                    (Color::rgb(104, 239, 204), COAL)
+                } else if voice {
+                    (Color::rgb(82, 64, 44), AMBER)
+                } else {
+                    (Color::rgb(55, 62, 77), INK)
+                };
+                if let Some(path) = rounded(inset(r, px(1.), px(1.)), 16. * s) {
+                    fill(&mut p, &path, bg);
+                }
+                let at = |dx: f32, dy: f32| (x + dx*s, y + dy*s);
+                segment(&mut p, at(0., -6.), at(0., 0.), ink, 5.);
+                let mut arc = PathBuilder::new();
+                arc.move_to(x - 5.6*s, y - s);
+                arc.cubic_to(x - 5.6*s, y + 7.4*s, x + 5.6*s, y + 7.4*s, x + 5.6*s, y - s);
+                stroke(&mut p, &arc.finish().unwrap(), ink, 1.6*s);
+                segment(&mut p, at(0., 5.5), at(0., 8.), ink, 1.6);
+                if !on {
+                    segment(&mut p, at(-7., -7.), at(7., 7.), bg, 4.);
+                    segment(&mut p, at(-7., -7.), at(7., 7.), ink, 1.6);
+                }
+            }
             if let Some(r) = layout.editor {
                 if *state == PillState::Editing {
                     for dx in [-2.5, 2.5] {

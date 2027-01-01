@@ -415,6 +415,11 @@ impl NativeOverlay {
                     && let Ok(exe) = std::env::current_exe()
                 {
                     hud.chrome.enable_free_placement(exe.with_file_name("hud.position"));
+                    hud.chrome.voice_profile = match std::env::var("MEDDESK_HUD_PROFILE").as_deref() {
+                        Ok("text") => Some(false),
+                        Ok("voice") => Some(true),
+                        _ => None,
+                    };
                 }
                 hud.chrome
                     .start_loader(weak, hud.options.skin.clone(), waker.clone());
@@ -1617,6 +1622,11 @@ impl<S: Surfaces> Hud<S> {
             &mut layout,
         );
         if self.live && !self.chrome.compact {
+            if let Some(voice) = self.chrome.voice_profile
+                && self.context.presentation == HudPresentation::None
+            {
+                layout.reserve_mic(&scene.pill, voice);
+            }
             layout.reserve_review(&self.context, &mut self.renderer.fonts);
             if matches!(scene.pill, PillState::Ready | PillState::Listening)
                 && let Some(view) = self.chrome.foreground()
@@ -2158,6 +2168,14 @@ impl<S: Surfaces> Hud<S> {
             return self.emit(OverlayEvent::StopClicked);
         }
         if !active || predates || point != local || !current {
+            return Ok(());
+        }
+        if let Some((button, voice)) = layout.mic
+            && button.contains(point.0, point.1)
+        {
+            if source == InputSource::Physical && press.is_some() && !self.chrome.dragging() {
+                self.chrome.switch_profile(voice);
+            }
             return Ok(());
         }
         // A rapid second press on Stop must not reactivate the session.

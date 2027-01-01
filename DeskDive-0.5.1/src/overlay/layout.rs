@@ -207,6 +207,7 @@ pub struct PillLayout {
     pub scale: f32,
     pub orb: Rect,
     pub editor: Option<Rect>,
+    pub(super) mic: Option<(Rect, bool)>,
     pub stop: Option<Rect>,
     pub resume: Option<Rect>,
     pub confirm: Option<Rect>,
@@ -268,6 +269,7 @@ impl InputShape {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct InteractiveLayout {
     bounds: Rect,
+    mic: Option<(Rect, bool)>,
     editor: Option<Rect>,
     resume: Option<Rect>,
     orb: Rect,
@@ -369,6 +371,7 @@ impl PillLayout {
             text_scroll: if *state == PillState::Editing { u32::MAX } else { 0 },
             text_overflow: 0,
             editor: None,
+            mic: None,
             stop: None,
             resume: None,
             confirm: None,
@@ -538,6 +541,30 @@ impl PillLayout {
         self.bounds.y = host.y.saturating_add_unsigned(top);
     }
 
+    /// Reserve a stable slot beside Edit. Keep Stop stationary while working.
+    pub(super) fn reserve_mic(&mut self, state: &PillState, voice: bool) {
+        if self.card.is_some() || self.recording.is_some() || self.sharing
+            || !matches!(state, PillState::Ready | PillState::Listening | PillState::Paused | PillState::Running)
+        {
+            return;
+        }
+        let Some(button) = self.editor.or(self.resume) else { return };
+        let extra = (40. * self.scale).round() as u32;
+        if self.host.width.saturating_sub(self.bounds.width) < extra {
+            return;
+        }
+        self.live_width += extra;
+        self.bounds.width += extra;
+        for r in self.editor.iter_mut().chain(&mut self.resume).chain(&mut self.stop) {
+            r.x += extra as i32;
+        }
+        if *state == PillState::Running {
+            self.status.width += extra;
+        } else {
+            self.mic = Some((button, voice));
+        }
+    }
+
     /// Grow into the usable space to the left of Stop. Translate the local
     /// controls by exactly the same physical pixels, even at fractional DPI.
     pub(super) fn speech_width(&mut self, fraction: f32) -> bool {
@@ -549,6 +576,9 @@ impl PillLayout {
         self.bounds.x -= delta;
         self.bounds.width = width;
         self.status.width = self.status.width.saturating_add_signed(delta);
+        if let Some((mic, _)) = &mut self.mic {
+            mic.x += delta;
+        }
         for control in self.editor.iter_mut().chain(&mut self.stop) {
             control.x += delta;
         }
@@ -585,6 +615,9 @@ impl PillLayout {
             self.bounds.width += extra;
             self.live_width += extra;
             self.status.width += extra;
+            if let Some((mic, _)) = &mut self.mic {
+                mic.x += extra as i32;
+            }
             for control in self.resume.iter_mut().chain(&mut self.stop) {
                 control.x += extra as i32;
             }
@@ -656,6 +689,9 @@ impl PillLayout {
             .saturating_sub(self.bounds.width);
         self.bounds.width += extra;
         self.status.width += extra;
+        if let Some((mic, _)) = &mut self.mic {
+            mic.x += extra as i32;
+        }
         for control in self.editor.iter_mut().chain(&mut self.stop) {
             control.x += extra as i32;
         }
@@ -904,6 +940,7 @@ impl PillLayout {
         InteractiveLayout {
             bounds: self.bounds,
             editor: self.editor,
+            mic: self.mic,
             resume: self.resume,
             orb: self.orb,
             stop: self.stop.map(local_and_screen),

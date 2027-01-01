@@ -193,7 +193,15 @@
          select: mpsc::Sender<PromptTarget>,
 --- a/src/overlay/layout.rs
 +++ b/src/overlay/layout.rs
-@@ -215,6 +215,9 @@
+@@ -207,6 +207,7 @@
+     pub scale: f32,
+     pub orb: Rect,
+     pub editor: Option<Rect>,
++    pub(super) mic: Option<(Rect, bool)>,
+     pub stop: Option<Rect>,
+     pub resume: Option<Rect>,
+     pub confirm: Option<Rect>,
+@@ -215,6 +216,9 @@
      pub(super) status: Rect,
      pub(super) notice: Option<MsgKey>,
      pub(super) review: Option<(Rect, String)>,
@@ -203,7 +211,15 @@
      pub(super) review_unknown: bool,
      pub(super) host: Rect,
      pub(super) locale: Locale,
-@@ -362,6 +365,9 @@
+@@ -265,6 +269,7 @@
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub(super) struct InteractiveLayout {
+     bounds: Rect,
++    mic: Option<(Rect, bool)>,
+     editor: Option<Rect>,
+     resume: Option<Rect>,
+     orb: Rect,
+@@ -362,7 +367,11 @@
              notice,
              review: None,
              review_unknown: false,
@@ -211,9 +227,11 @@
 +            text_scroll: if *state == PillState::Editing { u32::MAX } else { 0 },
 +            text_overflow: 0,
              editor: None,
++            mic: None,
              stop: None,
              resume: None,
-@@ -374,8 +380,13 @@
+             confirm: None,
+@@ -374,8 +383,13 @@
              recording: None,
              live_width: 0,
          };
@@ -228,7 +246,7 @@
                  as f32
                  / s))
              .ceil() as u32;
-@@ -419,9 +430,7 @@
+@@ -419,9 +433,7 @@
                  .max(72);
              let available = (host.width as f32 / s).floor() as u32;
              let secondary = !stopped && (can_edit || paused) && 94 + longest + stop_w <= available;
@@ -239,7 +257,7 @@
                  94 + stop_w
              } else {
                  54 + stop_w
-@@ -445,8 +454,10 @@
+@@ -445,8 +457,10 @@
              };
              l.orb = control(5, 32);
              l.status = rect(px(36), 0, px(w - reserved + 36) - px(36), px(h));
@@ -252,7 +270,58 @@
                  l.stop = Some(control(x, stop_w));
                  if editing {
                      l.editor = Some(control(36, x - 48));
-@@ -594,10 +605,79 @@
+@@ -527,6 +541,30 @@
+         self.bounds.y = host.y.saturating_add_unsigned(top);
+     }
+
++    /// Reserve a stable slot beside Edit. Keep Stop stationary while working.
++    pub(super) fn reserve_mic(&mut self, state: &PillState, voice: bool) {
++        if self.card.is_some() || self.recording.is_some() || self.sharing
++            || !matches!(state, PillState::Ready | PillState::Listening | PillState::Paused | PillState::Running)
++        {
++            return;
++        }
++        let Some(button) = self.editor.or(self.resume) else { return };
++        let extra = (40. * self.scale).round() as u32;
++        if self.host.width.saturating_sub(self.bounds.width) < extra {
++            return;
++        }
++        self.live_width += extra;
++        self.bounds.width += extra;
++        for r in self.editor.iter_mut().chain(&mut self.resume).chain(&mut self.stop) {
++            r.x += extra as i32;
++        }
++        if *state == PillState::Running {
++            self.status.width += extra;
++        } else {
++            self.mic = Some((button, voice));
++        }
++    }
++
+     /// Grow into the usable space to the left of Stop. Translate the local
+     /// controls by exactly the same physical pixels, even at fractional DPI.
+     pub(super) fn speech_width(&mut self, fraction: f32) -> bool {
+@@ -538,6 +576,9 @@
+         self.bounds.x -= delta;
+         self.bounds.width = width;
+         self.status.width = self.status.width.saturating_add_signed(delta);
++        if let Some((mic, _)) = &mut self.mic {
++            mic.x += delta;
++        }
+         for control in self.editor.iter_mut().chain(&mut self.stop) {
+             control.x += delta;
+         }
+@@ -574,6 +615,9 @@
+             self.bounds.width += extra;
+             self.live_width += extra;
+             self.status.width += extra;
++            if let Some((mic, _)) = &mut self.mic {
++                mic.x += extra as i32;
++            }
+             for control in self.resume.iter_mut().chain(&mut self.stop) {
+                 control.x += extra as i32;
+             }
+@@ -594,10 +638,82 @@
          );
      }
 
@@ -307,6 +376,9 @@
 +            .saturating_sub(self.bounds.width);
 +        self.bounds.width += extra;
 +        self.status.width += extra;
++        if let Some((mic, _)) = &mut self.mic {
++            mic.x += extra as i32;
++        }
 +        for control in self.editor.iter_mut().chain(&mut self.stop) {
 +            control.x += extra as i32;
 +        }
@@ -333,7 +405,15 @@
      }
 
      pub(super) fn update_recording(&mut self, recording: &RecordingStatus) {
-@@ -867,6 +947,10 @@
+@@ -824,6 +940,7 @@
+         InteractiveLayout {
+             bounds: self.bounds,
+             editor: self.editor,
++            mic: self.mic,
+             resume: self.resume,
+             orb: self.orb,
+             stop: self.stop.map(local_and_screen),
+@@ -867,6 +984,10 @@
              }
              return None;
          }
@@ -344,7 +424,7 @@
          // The compact surface routes its only hit through the Quick Panel.
          // It has no editor, resume control or standalone Stop button.
          self.stop?;
-@@ -885,6 +969,48 @@
+@@ -885,6 +1006,48 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -395,7 +475,7 @@
      fn unknown_focus_review_names_the_application_in_the_localized_warning() {
 --- a/src/overlay/native.rs
 +++ b/src/overlay/native.rs
-@@ -410,6 +410,12 @@
+@@ -410,6 +410,17 @@
                          }
                      }
                  }));
@@ -404,13 +484,24 @@
 +                    && let Ok(exe) = std::env::current_exe()
 +                {
 +                    hud.chrome.enable_free_placement(exe.with_file_name("hud.position"));
++                    hud.chrome.voice_profile = match std::env::var("MEDDESK_HUD_PROFILE").as_deref() {
++                        Ok("text") => Some(false),
++                        Ok("voice") => Some(true),
++                        _ => None,
++                    };
 +                }
                  hud.chrome
                      .start_loader(weak, hud.options.skin.clone(), waker.clone());
                  if ready
-@@ -1612,6 +1618,13 @@
+@@ -1611,7 +1622,19 @@
+             &mut layout,
          );
          if self.live && !self.chrome.compact {
++            if let Some(voice) = self.chrome.voice_profile
++                && self.context.presentation == HudPresentation::None
++            {
++                layout.reserve_mic(&scene.pill, voice);
++            }
              layout.reserve_review(&self.context, &mut self.renderer.fonts);
 +            if matches!(scene.pill, PillState::Ready | PillState::Listening)
 +                && let Some(view) = self.chrome.foreground()
@@ -422,7 +513,7 @@
          }
          if self.canvas_presentation == self.context.presentation
              && let Some(previous) = self.layout.as_ref().and_then(|l| l.card.as_ref())
-@@ -1841,38 +1854,6 @@
+@@ -1841,38 +1864,6 @@
              self.expanding_since = None;
          }
          if repaint && !compact {
@@ -461,7 +552,7 @@
              let mut draft;
              let text = match state {
                  PillState::Editing => {
-@@ -1892,6 +1873,42 @@
+@@ -1892,6 +1883,42 @@
                  }
                  _ => "",
              };
@@ -504,7 +595,7 @@
              self.pill = Some(self.renderer.pill_content(
                  state,
                  layout,
-@@ -1946,7 +1963,7 @@
+@@ -1946,7 +1973,7 @@
              let pill_input = self
                  .chrome
                  .input(layout)
@@ -513,10 +604,18 @@
                  .map(|rect| InputShape {
                      rect,
                      radius_px: if compact { 0 } else { layout.radius() },
-@@ -2143,6 +2160,14 @@
+@@ -2143,6 +2170,22 @@
          if !active || predates || point != local || !current {
              return Ok(());
          }
++        if let Some((button, voice)) = layout.mic
++            && button.contains(point.0, point.1)
++        {
++            if source == InputSource::Physical && press.is_some() && !self.chrome.dragging() {
++                self.chrome.switch_profile(voice);
++            }
++            return Ok(());
++        }
 +        // A rapid second press on Stop must not reactivate the session.
 +        if *state == PillState::Terminated
 +            && self.pill_presented_instant.is_none_or(|shown| {
@@ -528,7 +627,7 @@
          // Click and RootClick carry a down only, never a trusted activation.
          if matches!(event, Some(OverlayEvent::ConfirmClicked(_))) {
              return Ok(());
-@@ -2150,10 +2175,11 @@
+@@ -2150,10 +2193,11 @@
          if let Some(event) = event {
              self.emit(event)?;
          } else if source == InputSource::Physical
@@ -542,7 +641,7 @@
          }
          Ok(())
      }
-@@ -2190,6 +2216,7 @@
+@@ -2190,6 +2234,7 @@
              && self.displayed == Some(self.layout.as_ref().unwrap().interactive(&state));
          let panel_gen = self.chrome.panel_gen;
          let drag_position = self.chrome.drag_position();
@@ -550,7 +649,7 @@
          let hovered = self.chrome.motion.hovered;
          let mut committed_candidate = false;
          let mut inputs = inputs.into_iter().peekable();
-@@ -2213,6 +2240,11 @@
+@@ -2213,6 +2258,11 @@
                  }
                  (input, _) => (input, None),
              };
@@ -562,7 +661,7 @@
              match input {
                  UiInput::Redraw => {
                      // A scale change invalidates pointer coordinates, not the
-@@ -2341,7 +2373,7 @@
+@@ -2341,7 +2391,7 @@
                              }
                              None if active => {
                                  self.chrome
@@ -571,7 +670,7 @@
                              }
                              _ => continue,
                          }
-@@ -2382,7 +2414,9 @@
+@@ -2382,7 +2432,9 @@
                  UiInput::PanelDrag(x, y, end) => repaint |= self.chrome.panel_drag(x, y, end),
                  UiInput::CardScroll(rows) if rows != 0 => {
                      let layout = self.layout.as_mut().unwrap();
@@ -582,7 +681,7 @@
                          .is_some()
                          && let Some(card) = &mut layout.card
                      {
-@@ -2400,7 +2434,8 @@
+@@ -2400,7 +2452,8 @@
                      repaint = true;
                  }
                  UiInput::Motion(x, y) | UiInput::Release(x, y)
@@ -592,7 +691,7 @@
                  {
                      self.chrome
                          .hover(self.layout.as_ref().unwrap(), Some((x, y)));
-@@ -2457,6 +2492,7 @@
+@@ -2457,6 +2510,7 @@
          repaint |= self.last_panel_gen != Some(self.chrome.panel_gen);
          repaint |= hovered != self.chrome.motion.hovered;
          repaint |= !self.chrome.compact && drag_position != self.chrome.drag_position();
@@ -665,14 +764,52 @@
  }
 
  #[derive(Default)]
-@@ -40,9 +93,22 @@
+@@ -40,9 +93,60 @@
      available: Vec<SkinId>,
      drag: Option<Drag>,
      pill_docked: bool,
 +    free: Option<FreePlacement>,
++    pub(super) voice_profile: Option<bool>,
++    switcher: Option<std::process::Child>,
++    #[cfg(test)]
++    pub(super) requested_launcher: Option<&'static str>,
  }
 
  impl Chrome {
++    pub(super) fn switch_profile(&mut self, voice: bool) {
++        if self.voice_profile != Some(voice)
++            || self.switcher.as_mut().is_some_and(|p| matches!(p.try_wait(), Ok(None)))
++        {
++            return;
++        }
++        let launcher = if voice { "image-bar.vbs" } else { "voice-bar.vbs" };
++        #[cfg(test)]
++        if cfg!(test) {
++            self.requested_launcher = Some(launcher);
++            return;
++        }
++        let Ok(exe) = std::env::current_exe() else { return };
++        let Some(root) = exe.ancestors().nth(3) else { return };
++        let script = root.join(launcher);
++        let Some(win) = std::env::var_os("SystemRoot") else { return };
++        if !script.is_file() {
++            return;
++        }
++        self.cancel_drag();
++        self.close();
++        // Only launch the project's fixed entry points. Voice consent and
++        // headset selection stay in the same path as a manual launch.
++        self.switcher = std::process::Command::new(
++            std::path::PathBuf::from(win).join("System32").join("wscript.exe")
++        )
++        .current_dir(root)
++        .arg(script)
++        .env_remove("MEDGEMMA_API_KEY")
++        .env_remove("DESKDIVE_HEADSET_BARGE_IN")
++        .env("MEDDESK_SWITCH_FROM", std::process::id().to_string())
++        .spawn().ok();
++    }
++
 +    pub(super) fn enable_free_placement(&mut self, path: std::path::PathBuf) {
 +        self.free = Some(FreePlacement::load(path));
 +    }
@@ -688,7 +825,7 @@
      pub(super) fn start_loader(
          &mut self,
          tx: std::sync::Weak<mpsc::Sender<Request>>,
-@@ -230,7 +296,7 @@
+@@ -230,7 +334,7 @@
              layout.place_pill(
                  options.top_offset,
                  self.pill_docked.then_some(options.anchor),
@@ -697,7 +834,7 @@
              );
          }
      }
-@@ -289,7 +355,9 @@
+@@ -289,7 +393,9 @@
          self.compact = compact;
          self.visible = visible;
          if !Self::allows_panel(state, presentation) {
@@ -708,7 +845,7 @@
              self.close();
          }
          if !self.visible {
-@@ -332,7 +400,11 @@
+@@ -332,7 +438,11 @@
          local: (i32, i32),
          press: Option<(i32, i32)>,
          skin: &SkinId,
@@ -720,7 +857,7 @@
          let inside = if self.compact {
              self.visible && layout.orb.contains(local.0, local.1)
          } else {
-@@ -347,6 +419,8 @@
+@@ -347,6 +457,8 @@
                  start,
                  grab: local,
                  host: layout.host,
@@ -729,7 +866,7 @@
                  scale: layout.scale,
                  position: None,
              });
-@@ -373,9 +447,15 @@
+@@ -373,9 +485,15 @@
          if !matches!(input, UiInput::Release(..)) {
              return None;
          }
@@ -749,7 +886,7 @@
          self.pill_docked |= !self.compact;
 --- a/src/overlay/native/tests.rs
 +++ b/src/overlay/native/tests.rs
-@@ -1997,6 +1997,87 @@
+@@ -1997,6 +1997,124 @@
  }
 
  #[test]
@@ -802,6 +939,38 @@
 +}
 +
 +#[test]
++fn mic_button_switches_profiles_only_for_physical_idle_presses() {
++    for (voice, state, target) in [
++        (false, PillState::Ready, "voice-bar.vbs"),
++        (true, PillState::Listening, "image-bar.vbs"),
++        (true, PillState::Paused, "image-bar.vbs"),
++    ] {
++        let mut hud = live_on(1400, 144);
++        hud.chrome.voice_profile = Some(voice);
++        show(&mut hud, state);
++        let layout = hud.layout.as_ref().unwrap();
++        let (r, mode) = layout.mic.unwrap();
++        assert_eq!(mode, voice);
++        let (x, y) = (r.x + 12, r.y + 12);
++        let press = (layout.bounds.x + x, layout.bounds.y + y);
++        for source in [InputSource::Synthetic, InputSource::Physical] {
++            hud.windows.inputs = vec![
++                UiInput::Click(x, y, source, Instant::now()),
++                UiInput::Press(press.0, press.1),
++                UiInput::Release(press.0, press.1),
++            ];
++            hud.poll().unwrap();
++            assert_eq!(hud.chrome.requested_launcher, (source == InputSource::Physical).then_some(target));
++            assert!(!hud.chrome.open && !hud.chrome.dragging());
++        }
++        for next in [PillState::Running, PillState::Editing, PillState::Terminated] {
++            show(&mut hud, next);
++            assert!(hud.layout.as_ref().unwrap().mic.is_none());
++        }
++    }
++}
++
++#[test]
 +fn free_hud_render_states() {
 +    let mut renderer = Renderer::new();
 +    for (name, state) in [
@@ -815,6 +984,7 @@
 +            scale: Some(1.5), locale: crate::i18n::Locale::ZhCn, ..Default::default()
 +        };
 +        let mut l = PillLayout::with_options(&scene(state.clone()), host, options);
++        l.reserve_mic(&state, state == PillState::Listening);
 +        let question = "请指出最大的囊样暗区，并说明位置。";
 +        if state == PillState::Editing {
 +            l.fit_editor(question, &mut renderer.fonts);
@@ -823,6 +993,10 @@
 +            let reply = crate::overlay::foreground::AssistantReply::from_text(
 +                "较大的暗区位于画面中央偏右。\n请结合原始影像复核。").unwrap();
 +            l.reserve_answer(&reply, &mut renderer.fonts);
++        }
++        if let Some((mic, _)) = l.mic {
++            assert!(mic.x >= l.status.x + l.status.width as i32);
++            assert!(mic.x + mic.width as i32 <= l.editor.or(l.resume).unwrap().x);
 +        }
 +        let p = renderer.pill_content(&state, &l, question, None, None, None).unwrap();
 +        assert_eq!(p.width(), l.bounds.width);
@@ -837,7 +1011,7 @@
  fn pill_tracks_the_pointer_and_snaps_to_six_usable_area_anchors() {
      use HudAnchor::*;
      let mut hud = live_on(1600, 96);
-@@ -2797,6 +2878,36 @@
+@@ -2797,6 +2915,36 @@
      );
  }
 
@@ -982,8 +1156,36 @@
          if let Some(card) = &layout.card {
              let b = Rect {
                  x: 0,
-@@ -1126,9 +1173,17 @@
+@@ -1124,11 +1171,45 @@
+                     3.,
+                 );
              };
++            if let Some((r, voice)) = layout.mic {
++                let x = r.x as f32 + r.width as f32 / 2.;
++                let y = r.y as f32 + r.height as f32 / 2.;
++                let on = voice && !layout.muted && *state == PillState::Listening;
++                let (bg, ink) = if on {
++                    (Color::rgb(104, 239, 204), COAL)
++                } else if voice {
++                    (Color::rgb(82, 64, 44), AMBER)
++                } else {
++                    (Color::rgb(55, 62, 77), INK)
++                };
++                if let Some(path) = rounded(inset(r, px(1.), px(1.)), 16. * s) {
++                    fill(&mut p, &path, bg);
++                }
++                let at = |dx: f32, dy: f32| (x + dx*s, y + dy*s);
++                segment(&mut p, at(0., -6.), at(0., 0.), ink, 5.);
++                let mut arc = PathBuilder::new();
++                arc.move_to(x - 5.6*s, y - s);
++                arc.cubic_to(x - 5.6*s, y + 7.4*s, x + 5.6*s, y + 7.4*s, x + 5.6*s, y - s);
++                stroke(&mut p, &arc.finish().unwrap(), ink, 1.6*s);
++                segment(&mut p, at(0., 5.5), at(0., 8.), ink, 1.6);
++                if !on {
++                    segment(&mut p, at(-7., -7.), at(7., 7.), bg, 4.);
++                    segment(&mut p, at(-7., -7.), at(7., 7.), ink, 1.6);
++                }
++            }
              if let Some(r) = layout.editor {
                  if *state == PillState::Editing {
 -                    pencil(&mut p, x, y);
@@ -1002,7 +1204,7 @@
                      pencil(&mut p, r.x as f32 + r.width as f32 / 2., center);
                  }
              }
-@@ -1153,13 +1208,8 @@
+@@ -1153,13 +1234,8 @@
                      StatusMicMuted
                  }
                  PillState::Listening => {
@@ -1018,7 +1220,7 @@
                          segment(
                              &mut p,
                              (x + dx * s, y - h * s),
-@@ -1193,17 +1243,10 @@
+@@ -1193,17 +1269,10 @@
                      StatusPausedShort
                  }
                  PillState::Running => {
@@ -1040,7 +1242,7 @@
                      match phase {
                          Some(HudPhase::Thinking) => PhaseThinking,
                          Some(HudPhase::Locating) => PhaseLocating,
-@@ -1222,7 +1265,9 @@
+@@ -1222,7 +1291,9 @@
                          fill(&mut p, &path, MUTED);
                          StatusStopped
                      } else {
@@ -1051,7 +1253,7 @@
                          StatusReady
                      }
                  }
-@@ -1264,6 +1309,7 @@
+@@ -1264,6 +1335,7 @@
              } else if matches!(state, PillState::Ready | PillState::Listening)
                  && !layout.muted
                  && layout.notice.is_none()
@@ -1059,7 +1261,7 @@
                  && let Some(view) = foreground
              {
                  let target = c.text(foreground::target_key(view.target));
-@@ -1306,6 +1352,14 @@
+@@ -1306,6 +1378,14 @@
                  );
              }
          }
@@ -1074,7 +1276,7 @@
          if let Some((area, text)) = &layout.review {
              let mut buffer =
                  wrap_text(&mut self.fonts, text, Some(area.width), s, Weight::SEMIBOLD);
-@@ -1344,7 +1398,34 @@
+@@ -1344,7 +1424,34 @@
                  return Err(OverlayError::sharing_unavailable());
              }
          }
@@ -1109,7 +1311,7 @@
              let square = Rect {
                  x: b.x + px(8.) as i32,
                  y: b.y + (b.height.saturating_sub(px(10.)) / 2) as i32,
-@@ -1352,7 +1433,7 @@
+@@ -1352,7 +1459,7 @@
                  height: px(10.),
              };
              if let Some(path) = rounded(square, 2. * s) {
@@ -1118,7 +1320,7 @@
              }
              let label = Rect {
                  x: b.x + px(26.) as i32,
-@@ -1363,7 +1444,7 @@
+@@ -1363,7 +1470,7 @@
                  &mut p,
                  label,
                  c.text(BtnStop),
@@ -1127,7 +1329,7 @@
                  (14. * s, Weight::SEMIBOLD, Align::Left),
                  false,
              );
-@@ -1659,7 +1740,7 @@
+@@ -1659,7 +1766,7 @@
                      marked: mark.clone(),
                      selected,
                  }));
@@ -1136,7 +1338,7 @@
                  assert!(EDITOR_RANGES.take().is_none());
                  let anchor = CANDIDATE.take().unwrap();
                  (image, anchor)
-@@ -1746,7 +1827,7 @@
+@@ -1746,7 +1853,7 @@
                  };
                  let short = paint("last");
                  let mic = short.pixel(21, 22).unwrap();

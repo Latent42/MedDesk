@@ -37,6 +37,8 @@ Copy-Item server.example.txt server.local.txt
 
 Drag the waveform or status label to position the HUD within the current display. When editing, drag the six-dot grip. Text and voice modes share the last position.
 
+When idle, click the microphone next to the pencil. Confirm and choose headphones or speakers. Mint green indicates listening. Click again to return to text. The HUD restarts briefly and restores its position.
+
 ## What goes to the server
 
 The motion buffer keeps up to eight foreground-window samples in memory, four per second. Sustained changes can trigger an MP4 on a question. Still scenes, pointing requests, multiple displays and missing encoders use a current JPEG. Keep other windows clear of sensitive content even during video use. The model does not analyze a continuous background feed.

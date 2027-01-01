@@ -94,9 +94,47 @@ pub(in crate::overlay) struct Chrome {
     drag: Option<Drag>,
     pill_docked: bool,
     free: Option<FreePlacement>,
+    pub(super) voice_profile: Option<bool>,
+    switcher: Option<std::process::Child>,
+    #[cfg(test)]
+    pub(super) requested_launcher: Option<&'static str>,
 }
 
 impl Chrome {
+    pub(super) fn switch_profile(&mut self, voice: bool) {
+        if self.voice_profile != Some(voice)
+            || self.switcher.as_mut().is_some_and(|p| matches!(p.try_wait(), Ok(None)))
+        {
+            return;
+        }
+        let launcher = if voice { "image-bar.vbs" } else { "voice-bar.vbs" };
+        #[cfg(test)]
+        if cfg!(test) {
+            self.requested_launcher = Some(launcher);
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else { return };
+        let Some(root) = exe.ancestors().nth(3) else { return };
+        let script = root.join(launcher);
+        let Some(win) = std::env::var_os("SystemRoot") else { return };
+        if !script.is_file() {
+            return;
+        }
+        self.cancel_drag();
+        self.close();
+        // Only launch the project's fixed entry points. Voice consent and
+        // headset selection stay in the same path as a manual launch.
+        self.switcher = std::process::Command::new(
+            std::path::PathBuf::from(win).join("System32").join("wscript.exe")
+        )
+        .current_dir(root)
+        .arg(script)
+        .env_remove("MEDGEMMA_API_KEY")
+        .env_remove("DESKDIVE_HEADSET_BARGE_IN")
+        .env("MEDDESK_SWITCH_FROM", std::process::id().to_string())
+        .spawn().ok();
+    }
+
     pub(super) fn enable_free_placement(&mut self, path: std::path::PathBuf) {
         self.free = Some(FreePlacement::load(path));
     }

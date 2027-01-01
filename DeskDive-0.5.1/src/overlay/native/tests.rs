@@ -2046,6 +2046,38 @@ fn free_hud_release_edit_cancel_and_reopen() {
 }
 
 #[test]
+fn mic_button_switches_profiles_only_for_physical_idle_presses() {
+    for (voice, state, target) in [
+        (false, PillState::Ready, "voice-bar.vbs"),
+        (true, PillState::Listening, "image-bar.vbs"),
+        (true, PillState::Paused, "image-bar.vbs"),
+    ] {
+        let mut hud = live_on(1400, 144);
+        hud.chrome.voice_profile = Some(voice);
+        show(&mut hud, state);
+        let layout = hud.layout.as_ref().unwrap();
+        let (r, mode) = layout.mic.unwrap();
+        assert_eq!(mode, voice);
+        let (x, y) = (r.x + 12, r.y + 12);
+        let press = (layout.bounds.x + x, layout.bounds.y + y);
+        for source in [InputSource::Synthetic, InputSource::Physical] {
+            hud.windows.inputs = vec![
+                UiInput::Click(x, y, source, Instant::now()),
+                UiInput::Press(press.0, press.1),
+                UiInput::Release(press.0, press.1),
+            ];
+            hud.poll().unwrap();
+            assert_eq!(hud.chrome.requested_launcher, (source == InputSource::Physical).then_some(target));
+            assert!(!hud.chrome.open && !hud.chrome.dragging());
+        }
+        for next in [PillState::Running, PillState::Editing, PillState::Terminated] {
+            show(&mut hud, next);
+            assert!(hud.layout.as_ref().unwrap().mic.is_none());
+        }
+    }
+}
+
+#[test]
 fn free_hud_render_states() {
     let mut renderer = Renderer::new();
     for (name, state) in [
@@ -2059,6 +2091,7 @@ fn free_hud_render_states() {
             scale: Some(1.5), locale: crate::i18n::Locale::ZhCn, ..Default::default()
         };
         let mut l = PillLayout::with_options(&scene(state.clone()), host, options);
+        l.reserve_mic(&state, state == PillState::Listening);
         let question = "请指出最大的囊样暗区，并说明位置。";
         if state == PillState::Editing {
             l.fit_editor(question, &mut renderer.fonts);
@@ -2067,6 +2100,10 @@ fn free_hud_render_states() {
             let reply = crate::overlay::foreground::AssistantReply::from_text(
                 "较大的暗区位于画面中央偏右。\n请结合原始影像复核。").unwrap();
             l.reserve_answer(&reply, &mut renderer.fonts);
+        }
+        if let Some((mic, _)) = l.mic {
+            assert!(mic.x >= l.status.x + l.status.width as i32);
+            assert!(mic.x + mic.width as i32 <= l.editor.or(l.resume).unwrap().x);
         }
         let p = renderer.pill_content(&state, &l, question, None, None, None).unwrap();
         assert_eq!(p.width(), l.bounds.width);

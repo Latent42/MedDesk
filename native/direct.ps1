@@ -51,13 +51,24 @@ if (!(Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $hudExe)) {
     $exe=$hudExe
 }
 $env:DESKDIVE_FREE_HUD='1'
+$switchFrom=$env:MEDDESK_SWITCH_FROM
+$env:MEDDESK_SWITCH_FROM=$null
+$env:MEDDESK_HUD_PROFILE=$null
 $useHud=(Test-Path -LiteralPath $hudExe) -and (Test-Path -LiteralPath "$PSScriptRoot\hud.enabled")
 if ($Mode -in @('Point','PointTest','Bar','Voice','PlaybackTest') -and !$env:DESKDIVE_CAPTURE_STREAM) {
     $env:DESKDIVE_CAPTURE_STREAM='1'
 }
 if ($Mode -in @('Point','PointTest','Bar','Voice','PlaybackTest') -and $env:DESKDIVE_CAPTURE_STREAM -eq '1' -and $env:DESKDIVE_MOTION -ne '0') {
     $encoder=Join-Path $PSScriptRoot '../desktop/DeskDive-HUD/ffmpeg.exe'
-    if ((Test-Path -LiteralPath $encoder) -and (Get-FileHash -LiteralPath $encoder).Hash -eq '3256173F3F8BFFD7DF12227C68ADF68025EDB1832273A9530688A7BB1ED8EDEC') {
+    # Windows PowerShell launched from another host may lack Get-FileHash.
+    $encoderHash=$null
+    if (Test-Path -LiteralPath $encoder) {
+        $sha=[Security.Cryptography.SHA256]::Create()
+        $file=[IO.File]::OpenRead($encoder)
+        try { $encoderHash=[BitConverter]::ToString($sha.ComputeHash($file)).Replace('-','') }
+        finally { $file.Dispose(); $sha.Dispose() }
+    }
+    if ($encoderHash -eq '3256173F3F8BFFD7DF12227C68ADF68025EDB1832273A9530688A7BB1ED8EDEC') {
         $env:DESKDIVE_MOTION_ENCODER=(Resolve-Path -LiteralPath $encoder).Path
     }
 }
@@ -71,6 +82,15 @@ if ($LASTEXITCODE -eq 0) {
     $live=($running|ConvertFrom-Json).status
     if (!$owner -or $owner.ProcessId -ne $live.instance.pid) {throw 'A different DeskDive owner is running. Use its UI to stop it first.'}
 }
+# A delayed confirmation must not replace a different session.
+if ($switchFrom) {
+    if (!$owner -or !$live -or $owner.ProcessId.ToString() -ne $switchFrom -or
+        $live.instance.pid -ne $owner.ProcessId -or !$useHud -or
+        !(($Mode -eq 'Voice' -and $owner.CommandLine.Contains($hudConfig)) -or
+          ($Mode -eq 'Point' -and $owner.CommandLine.Contains($voiceConfig)))) {
+        throw 'HUD session changed. Use the microphone on the current HUD.'
+    }
+}
 if ($Mode -eq 'Read' -and $owner) {throw 'Read-back requires standalone mode. Stop this daemon first.'}
 $pointMode=$Mode -in @('Point','PointTest','Bar')
 if ($pointMode) { $config=$pointConfig }
@@ -81,6 +101,8 @@ if ($Mode -in @('Voice','PlaybackTest')) {
     if(!(Test-Path $config)){throw 'Missing voice configuration'}
     Start-SpeechTunnel
 }
+if ($config -eq $hudConfig) { $env:MEDDESK_HUD_PROFILE='text' }
+if ($config -eq $voiceConfig) { $env:MEDDESK_HUD_PROFILE='voice' }
 if($owner -and $Mode -in @('Status','Pause','Resume','UI','Stop','Check')){
     foreach($file in @($voiceConfig,$playConfig)){
         if($owner.CommandLine.Contains($file)){ $config=$file; $exe=$hudExe }
@@ -101,10 +123,18 @@ if ($Mode -eq 'View' -or $recoverVoice -or $reloadVoice -or ($owner -and !$owner
         if (!$live -or $live.active_jobs -ne 0 -or $live.permission_pending -or $live.recording.state -ne 'idle' -or $live.session.state -notin @('ready','paused','listening','terminated')) {
             throw 'A session is busy. Finish it before starting image review.'
         }
+        $leavingVoice=$owner.CommandLine.Contains($voiceConfig) -and $config -eq $hudConfig
         Invoke-DeskNative daemon stop
         for ($i=0;$i -lt 30;$i++) { if (!(Get-Process -Id $owner.ProcessId -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 500 }
         if (Get-Process -Id $owner.ProcessId -ErrorAction SilentlyContinue) { throw "Daemon still running" }
         $owner=$null
+        if ($leavingVoice) {
+            $tunnel=Get-SpeechTunnel
+            if ($tunnel) {
+                Stop-Process -Id $tunnel -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $voiceState -ErrorAction SilentlyContinue
+            }
+        }
     }
     if ($Mode -eq 'View') { $config=Join-Path $PSScriptRoot 'vision.toml' }
 }
